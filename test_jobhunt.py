@@ -86,7 +86,65 @@ HABR = """<?xml version="1.0"?><rss><channel>
 </channel></rss>""".encode()
 
 
+def hh_page(state: dict) -> bytes:
+    """An hh.ru-family page: the JSON state sits HTML-escaped inside a <template>."""
+    import html as _html
+    return (f'<html><template style="display:none" id="HH-Lux-InitialState">'
+            f'{_html.escape(json.dumps(state, ensure_ascii=False))}</template></html>').encode()
+
+
+def hh_row(vid, name, **kw):
+    r = {"vacancyId": vid, "name": name, "company": {"visibleName": "Genesis Group AG", "name": "genesis"},
+         "area": {"name": "Тбилиси"}, "compensation": {"noCompensation": {}},
+         "workFormats": [{"workFormatsElement": ["REMOTE"]}], "workExperience": "between3And6",
+         "publicationTime": {"$": "2026-10-31T17:57:18.110+03:00"},
+         "links": {"desktop": f"https://tbilisi.headhunter.ge/vacancy/{vid}"}}
+    r.update(kw)
+    return r
+
+
 class TestNormalizers(unittest.TestCase):
+    def test_headhunter_reads_embedded_state_and_fetches_details_for_kept_titles(self):
+        search = {"vacancySearchResult": {"totalResults": 2, "vacancies": [
+            hh_row(1, "Backend Senior PHP Developer", compensation={
+                "from": 4000, "currencyCode": "USD", "gross": False, "mode": "MONTH"}),
+            hh_row(2, "Junior PHP Developer", workFormats=[{"workFormatsElement": ["ON_SITE", "REMOTE"]}]),
+        ]}}
+        detail = {"vacancyView": {"vacancyFull": {"vacancy": {"description": "<p>We use <b>Symfony</b></p>"}}}}
+        get = FakeGet({"search/vacancy": hh_page(search), "/vacancy/1": hh_page(detail)})
+        cfg = {**CFG, "boards": {"headhunter_area": "28", "headhunter_roles": [96]}}
+        with unittest.mock.patch.object(jh, "HH_PAUSE_S", 0):
+            jobs = jh.src_headhunter(cfg, get)
+        a, b = jobs
+        self.assertEqual((a["id"], a["kind"]), ("headhunter:1", "hh"))
+        self.assertEqual((a["title"], a["company"]), ("Backend Senior PHP Developer", "Genesis Group AG"))
+        self.assertEqual(a["location"], "Тбилиси (remote)")
+        self.assertEqual(a["url"], "https://tbilisi.headhunter.ge/vacancy/1")
+        self.assertEqual(a["posted"], "2026-10-31")
+        self.assertEqual(a["salary"], "USD 4000–? /month net")
+        self.assertEqual((a["salary_min_usd"], a["salary_max_usd"]), (48000, 48000))
+        self.assertEqual(a["description"], "We use Symfony")
+        self.assertEqual(b["location"], "Тбилиси (on-site, remote)")
+        self.assertEqual(b["description"], "")  # junior title: no detail request
+        self.assertNotIn("https://tbilisi.headhunter.ge/vacancy/2", get.calls)
+        self.assertIn("area=28", get.calls[0])
+        self.assertIn("professional_role=96", get.calls[0])
+
+    def test_headhunter_pages_and_skips_rows_repeated_across_roles(self):
+        rows = [hh_row(i, "Junior Dev") for i in range(100)]
+        page0 = {"vacancySearchResult": {"totalResults": 101, "vacancies": rows}}
+        page1 = {"vacancySearchResult": {"totalResults": 101, "vacancies": [hh_row(100, "Junior Dev")]}}
+        get = FakeGet({"page=0": hh_page(page0), "page=1": hh_page(page1)})
+        cfg = {**CFG, "boards": {"headhunter_roles": [96, 160]}}
+        jobs = jh.src_headhunter(cfg, get)
+        self.assertEqual(len(jobs), 101)
+        self.assertEqual(len(get.calls), 4)  # 2 pages per role; the second role's rows are all repeats
+
+    def test_headhunter_page_without_state_is_an_error(self):
+        get = FakeGet({"search/vacancy": b"<html>captcha</html>"})
+        with self.assertRaises(ValueError):
+            jh.src_headhunter({**CFG, "boards": {"headhunter_roles": [96]}}, get)
+
     def test_remoteok_skips_legal_row_and_reads_salary(self):
         get = FakeGet({"remoteok.com": [
             {"legal": "terms"},
@@ -262,6 +320,8 @@ class TestFilter(unittest.TestCase):
         self.assertEqual(self.reason(job(kind="ats", location="Remote", posted="2026-08-01")), "age")
         self.assertIsNone(self.reason(job(kind="hn", location="Acme | REMOTE", posted="2026-10-02")),
                           "monthly HN thread uses the long window")
+        self.assertIsNone(self.reason(job(kind="hh", location="Тбилиси (on-site)", posted="2026-10-01")),
+                          "hh search only lists open vacancies: long window, no location_allow needed")
         self.assertIsNone(self.reason(job(posted="")), "unknown date is kept")
 
     def test_salary_floor_only_on_known_annual_usd(self):

@@ -334,6 +334,63 @@ def src_habr(cfg, get: Get) -> list[Job]:
     return out
 
 
+HH_STATE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
+HH_PER_PAGE = 100
+HH_MAX_PAGES = 5
+HH_PAUSE_S = 1.0           # between vacancy-page requests
+
+
+def _hh_state(raw: bytes) -> dict:
+    m = HH_STATE.search(raw.decode("utf-8", "replace"))
+    if not m:
+        raise ValueError("headhunter: page has no embedded state (captcha or layout change?)")
+    return json.loads(html.unescape(m.group(1)))
+
+
+def _hh_job(r: dict) -> Job:
+    comp = r.get("compensation") or {}
+    cur, lo, hi = comp.get("currencyCode") or "", comp.get("from"), comp.get("to")
+    salary = f"{salary_text(lo, hi, cur)} /month {'gross' if comp.get('gross') else 'net'}" if lo or hi else ""
+    monthly = comp.get("mode") == "MONTH"
+    lo_usd, hi_usd = usd_range(lo and lo * 12, hi and hi * 12, cur) if monthly else (None, None)
+    formats = [f.lower().replace("_", "-") for w in r.get("workFormats") or [] for f in w.get("workFormatsElement", [])]
+    loc = (r.get("area") or {}).get("name", "") + (f" ({', '.join(formats)})" if formats else "")
+    company = r.get("company") or {}
+    return mk("headhunter", "hh", r["vacancyId"], title=r.get("name", ""),
+              company=company.get("visibleName") or company.get("name", ""), location=loc,
+              url=(r.get("links") or {}).get("desktop", ""), posted=iso_date((r.get("publicationTime") or {}).get("$")),
+              salary=salary, salary_min_usd=lo_usd, salary_max_usd=hi_usd,
+              tags=[r["workExperience"]] if r.get("workExperience") else [])
+
+
+def src_headhunter(cfg, get: Get) -> list[Job]:
+    """hh.ru-family site (default headhunter.ge). The anonymous /vacancies API answers 403 (2026-11-28), so this
+    reads the JSON state that the search and vacancy pages embed. One search per professional role in
+    `headhunter_area`; the description (a request per vacancy) is fetched only for titles the prefilter keeps."""
+    b, f = cfg["boards"], cfg["filters"]
+    host = b.get("headhunter_host", "headhunter.ge")
+    out, ids = [], set()
+    for role in b.get("headhunter_roles", []):
+        for page in range(HH_MAX_PAGES):
+            params = {"area": b.get("headhunter_area", "28"), "professional_role": role,
+                      "items_on_page": HH_PER_PAGE, "order_by": "publication_time", "page": page}
+            res = _hh_state(get(f"https://{host}/search/vacancy?" + urllib.parse.urlencode(params)))
+            res = res.get("vacancySearchResult") or {}
+            for r in res.get("vacancies", []):
+                if r["vacancyId"] in ids:
+                    continue
+                ids.add(r["vacancyId"])
+                j = _hh_job(r)
+                if j["url"] and re.search(f["title_role"], j["title"], re.I) and not re.search(f["title_exclude"], j["title"], re.I):
+                    time.sleep(HH_PAUSE_S)
+                    v = _hh_state(get(j["url"]))["vacancyView"]["vacancyFull"]["vacancy"]
+                    j["description"] = text(v.get("description"))
+                out.append(j)
+            if (page + 1) * HH_PER_PAGE >= res.get("totalResults", 0):
+                break
+    return out
+
+
 def src_greenhouse(cfg, get: Get) -> list[Job]:
     out = []
     for org in cfg["ats"].get("greenhouse", []):
@@ -392,14 +449,14 @@ def src_workable(cfg, get: Get) -> list[Job]:
 SOURCES: dict[str, Callable] = {
     "remoteok": src_remoteok, "himalayas": src_himalayas, "wwr": src_wwr, "remotive": src_remotive,
     "workingnomads": src_workingnomads, "jobicy": src_jobicy, "hn": src_hn, "habr": src_habr,
-    "greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever, "workable": src_workable,
+    "headhunter": src_headhunter, "greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever, "workable": src_workable,
 }
 # Which config key switches each source on (a truthy bool or a non-empty list).
 SOURCE_KEYS = {
     "remoteok": ("boards", "remoteok"), "himalayas": ("boards", "himalayas_queries"),
     "wwr": ("boards", "wwr_categories"), "remotive": ("boards", "remotive_categories"),
     "workingnomads": ("boards", "workingnomads"), "jobicy": ("boards", "jobicy_industries"),
-    "hn": ("boards", "hn"), "habr": ("boards", "habr_queries"),
+    "hn": ("boards", "hn"), "habr": ("boards", "habr_queries"), "headhunter": ("boards", "headhunter_roles"),
     "greenhouse": ("ats", "greenhouse"), "ashby": ("ats", "ashby"), "lever": ("ats", "lever"),
     "workable": ("ats", "workable"),
 }
@@ -426,7 +483,8 @@ def reject_reason(j: Job, cfg, today: dt.date) -> str | None:
     if j["kind"] in ("ats", "hn") and not (rx("location_allow", j["location"]) or rx("text_allow", j["description"])):
         return "location"
     if j["posted"]:
-        limit = cfg["max_age_days_ats"] if j["kind"] in ("ats", "hn") else cfg["max_age_days"]
+        # hh search drops closed vacancies, so a listed one is still open, like a role on a company's own board.
+        limit = cfg["max_age_days_ats"] if j["kind"] in ("ats", "hn", "hh") else cfg["max_age_days"]
         if (today - dt.date.fromisoformat(j["posted"])).days > limit:
             return "age"
     hi = j["salary_max_usd"]

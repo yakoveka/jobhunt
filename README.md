@@ -56,7 +56,7 @@ For the free-text questions on an application form, run `/jobs answers <company>
 
 ## Sources
 
-RemoteOK, Himalayas, We Work Remotely, Remotive, Working Nomads, Jobicy, Hacker News "Who is hiring", Habr Career (Russian-speaking market, off by default), and the public Greenhouse / Ashby / Lever / Workable job feeds of any companies you list. LinkedIn isn't included: its terms forbid scraping. To add a source, write a `src_*` function in `jobhunt.py`, with a test.
+RemoteOK, Himalayas, We Work Remotely, Remotive, Working Nomads, Jobicy, Hacker News "Who is hiring", Habr Career (Russian-speaking market, off by default), headhunter.ge and the other hh.ru-family sites (one country's on-site and remote listings, off by default; read from the state the pages embed, because the anonymous hh API answers 403), and the public Greenhouse / Ashby / Lever / Workable job feeds of any companies you list. LinkedIn isn't included: its terms forbid scraping. To add a source, write a `src_*` function in `jobhunt.py`, with a test.
 
 Respect each source's terms: RemoteOK and Remotive ask for attribution if you republish listings (this tool doesn't), and Remotive allows at most 4 fetches a day.
 
