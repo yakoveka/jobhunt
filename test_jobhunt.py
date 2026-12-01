@@ -145,6 +145,15 @@ class TestNormalizers(unittest.TestCase):
         with self.assertRaises(ValueError):
             jh.src_headhunter({**CFG, "boards": {"headhunter_roles": [96]}}, get)
 
+    def test_headhunter_captcha_mid_run_keeps_rows_already_read(self):
+        page = {"vacancySearchResult": {"totalResults": 1, "vacancies": [hh_row(1, "Junior Dev")]}}
+        get = FakeGet({"professional_role=96": hh_page(page), "professional_role=160": b"<html>captcha</html>"})
+        with self.assertRaises(jh.PartialFetch) as cm:
+            jh.src_headhunter({**CFG, "boards": {"headhunter_roles": [96, 160, 104]}}, get)
+        self.assertEqual([j["id"] for j in cm.exception.jobs], ["headhunter:1"])
+        self.assertIn("no embedded state", str(cm.exception))
+        self.assertEqual(len(get.calls), 2, "stops at the first page without state")
+
     def test_getmatch_reads_offers_and_fetches_pages_for_kept_titles(self):
         offer = {"id": 1, "position": "Senior Go/PHP Developer", "company": {"name": "Mayflower"},
                  "url": "/vacancies/1-senior-go-php-developer", "published_at": "2026-11-25T12:30:39.150310",
@@ -292,6 +301,31 @@ class TestNormalizers(unittest.TestCase):
         self.assertEqual(j["description"], "PHP & Go")
         self.assertEqual(j["posted"], "2026-10-20")
 
+    def test_ats_org_that_fails_keeps_the_other_orgs_rows(self):
+        gone = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        row = {"id": 5, "title": "Backend Engineer", "absolute_url": "u", "content": ""}
+        get = FakeGet({"boards/dead/": gone, "boards/acme/": {"jobs": [row]}})
+        with self.assertRaises(jh.PartialFetch) as cm:
+            jh.src_greenhouse({**CFG, "ats": {"greenhouse": ["dead", "acme"]}}, get)
+        self.assertEqual([j["id"] for j in cm.exception.jobs], ["greenhouse:acme:5"])
+        self.assertEqual(str(cm.exception), "dead: HTTPError: HTTP Error 404: Not Found")
+        for src, key, frag in [(jh.src_ashby, "ashby", "api.ashbyhq.com"), (jh.src_lever, "lever", "api.lever.co"),
+                               (jh.src_workable, "workable", "apply.workable.com")]:
+            with self.subTest(src=key), self.assertRaises(jh.PartialFetch):
+                src({**CFG, "ats": {key: ["dead"]}}, FakeGet({frag: gone}))
+
+    def test_jobicy_one_call_per_geo_without_repeats(self):
+        def row(i, geo):
+            return {"id": i, "jobTitle": "Backend Engineer", "companyName": "A", "jobGeo": geo, "url": f"u{i}"}
+        get = FakeGet({"geo=emea": {"jobs": [row(1, "UK"), row(2, "Anywhere")]},
+                       "geo=anywhere": {"jobs": [row(2, "Anywhere"), row(3, "Anywhere")]}})
+        cfg = {**CFG, "boards": {"jobicy_industries": ["dev"], "jobicy_geos": ["emea", "anywhere"]}}
+        self.assertEqual([j["id"] for j in jh.src_jobicy(cfg, get)], ["jobicy:1", "jobicy:2", "jobicy:3"])
+        self.assertEqual(len(get.calls), 2)
+        plain = FakeGet({"jobicy.com": {"jobs": [row(1, "UK")]}})
+        jh.src_jobicy(CFG, plain)
+        self.assertNotIn("geo=", plain.calls[0], "no jobicy_geos: one unfiltered call")
+
     def test_ashby_and_lever(self):
         get = FakeGet({
             "api.ashbyhq.com": {"jobs": [{"id": "u1", "title": "Senior Fullstack Engineer", "location": "Europe",
@@ -376,6 +410,15 @@ class TestRun(unittest.TestCase):
             self.assertEqual(again["new"], 0)
             runs = (state / "runs.jsonl").read_text().splitlines()
             self.assertEqual(len(runs), 2)
+
+    def test_partial_fetch_keeps_rows_and_records_the_error(self):
+        def partial(c, g):
+            raise jh.PartialFetch([job(id="greenhouse:acme:1", kind="ats")], "dead: HTTPError: HTTP Error 404")
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources={"greenhouse": partial})
+        stat = summary["sources"]["greenhouse"]
+        self.assertEqual((stat["fetched"], stat["kept"], summary["new"]), (1, 1, 1))
+        self.assertEqual(stat["error"], "partial: dead: HTTPError: HTTP Error 404")
 
     def test_seen_entries_expire(self):
         with tempfile.TemporaryDirectory() as d:

@@ -69,7 +69,7 @@ Goal: a working hunt dir whose profile, master CV and criteria are the user's ow
    ## Worth a look (55 to threshold)       (table, max 10)
    ## Follow-ups       (row + drafted message)
    ## Skipped          (one line: counts by reason, e.g. "312 off-target title (prefilter), 40 hard-no location, …")
-   ## Source health    (from the last runs.jsonl line: errors, sources with 0 new)
+   ## Source health    (from the last runs.jsonl line: errors, sources with 0 new; an error starting "partial:" kept the rows read before it and names the failing ATS org or page: say which org to drop or check)
    ```
    Link application folders with relative markdown links (`[fit](../applications/<dir>/fit.md)`).
 7. PDFs: if you can run Bash, `jobhunt.py render`; otherwise the wrapper renders after you finish. Don't mention PDFs in the digest.

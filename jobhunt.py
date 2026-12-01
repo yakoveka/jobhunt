@@ -178,6 +178,28 @@ def rss_items(raw: bytes) -> list[dict]:
 
 # ---------- sources: (cfg, get) -> list[Job] ----------
 
+class PartialFetch(Exception):
+    """A source failed after reading some rows: `run` keeps `jobs` and records the error."""
+
+    def __init__(self, jobs: list[Job], error: str):
+        super().__init__(error)
+        self.jobs = jobs
+
+
+def each_org(orgs: list[str], fetch_org: Callable[[str], list[Job]]) -> list[Job]:
+    """Fetch every ATS org. One failing org (e.g. a board that went 404) is named in the error, and the rest's
+    rows are kept: before 2026-12-01 a single dead greenhouse org took the whole source down for four days."""
+    out, failed = [], []
+    for org in orgs:
+        try:
+            out += fetch_org(org)
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"{org}: {type(e).__name__}: {e}")
+    if failed:
+        raise PartialFetch(out, "; ".join(failed))
+    return out
+
+
 def src_remoteok(cfg, get: Get) -> list[Job]:
     out = []
     for r in get_json(get, "https://remoteok.com/api"):
@@ -278,20 +300,25 @@ def src_workingnomads(cfg, get: Get) -> list[Job]:
 
 
 def src_jobicy(cfg, get: Get) -> list[Job]:
-    out = []
+    """The API caps a call at 100 rows (~2 days of `dev`). Each `jobicy_geos` entry (a slug from
+    `?get=locations`) is its own call, so per-region calls reach further back; none = one unfiltered call."""
+    out: dict[str, Job] = {}
+    geos = cfg["boards"].get("jobicy_geos") or [None]
     for ind in cfg["boards"].get("jobicy_industries", []):
-        data = get_json(get, f"https://jobicy.com/api/v2/remote-jobs?count=100&industry={ind}")
-        for r in data.get("jobs", []):
-            cur = r.get("salaryCurrency") or "USD"
-            lo, hi = usd_range(r.get("annualSalaryMin"), r.get("annualSalaryMax"), cur)
-            out.append(mk("jobicy", "board", r.get("id"), title=html.unescape(r.get("jobTitle", "")),
-                          company=r.get("companyName", ""), location=r.get("jobGeo") or "Remote",
-                          url=r.get("url", ""), posted=iso_date(r.get("pubDate")),
-                          salary=salary_text(r.get("annualSalaryMin"), r.get("annualSalaryMax"), cur),
-                          salary_min_usd=lo, salary_max_usd=hi,
-                          tags=(r.get("jobIndustry") or []) + (r.get("jobLevel") or "").split(", "),
-                          description=text(r.get("jobDescription") or r.get("jobExcerpt"))))
-    return out
+        for geo in geos:
+            url = f"https://jobicy.com/api/v2/remote-jobs?count=100&industry={ind}" + (f"&geo={geo}" if geo else "")
+            for r in get_json(get, url).get("jobs", []):
+                cur = r.get("salaryCurrency") or "USD"
+                lo, hi = usd_range(r.get("annualSalaryMin"), r.get("annualSalaryMax"), cur)
+                j = mk("jobicy", "board", r.get("id"), title=html.unescape(r.get("jobTitle", "")),
+                       company=r.get("companyName", ""), location=r.get("jobGeo") or "Remote",
+                       url=r.get("url", ""), posted=iso_date(r.get("pubDate")),
+                       salary=salary_text(r.get("annualSalaryMin"), r.get("annualSalaryMax"), cur),
+                       salary_min_usd=lo, salary_max_usd=hi,
+                       tags=(r.get("jobIndustry") or []) + (r.get("jobLevel") or "").split(", "),
+                       description=text(r.get("jobDescription") or r.get("jobExcerpt")))
+                out.setdefault(j["id"], j)
+    return list(out.values())
 
 
 def src_hn(cfg, get: Get) -> list[Job]:
@@ -366,10 +393,22 @@ def _hh_job(r: dict) -> Job:
 def src_headhunter(cfg, get: Get) -> list[Job]:
     """hh.ru-family site (default headhunter.ge). The anonymous /vacancies API answers 403 (2026-11-28), so this
     reads the JSON state that the search and vacancy pages embed. One search per professional role in
-    `headhunter_area`; the description (a request per vacancy) is fetched only for titles the prefilter keeps."""
+    `headhunter_area`; the description (a request per vacancy) is fetched only for titles the prefilter keeps.
+    A page without state (a captcha, 2026-11-30) ends the run, keeping the rows already read."""
+    out: list[Job] = []
+    try:
+        _hh_fetch(cfg, get, out)
+    except ValueError as e:
+        if not out:
+            raise
+        raise PartialFetch(out, str(e)) from e
+    return out
+
+
+def _hh_fetch(cfg, get: Get, out: list[Job]) -> None:
     b, f = cfg["boards"], cfg["filters"]
     host = b.get("headhunter_host", "headhunter.ge")
-    out, ids = [], set()
+    ids = set()
     for role in b.get("headhunter_roles", []):
         for page in range(HH_MAX_PAGES):
             params = {"area": b.get("headhunter_area", "28"), "professional_role": role,
@@ -388,7 +427,6 @@ def src_headhunter(cfg, get: Get) -> list[Job]:
                 out.append(j)
             if (page + 1) * HH_PER_PAGE >= res.get("totalResults", 0):
                 break
-    return out
 
 
 GETMATCH_PER_PAGE = 100
@@ -430,19 +468,18 @@ def src_getmatch(cfg, get: Get) -> list[Job]:
 
 
 def src_greenhouse(cfg, get: Get) -> list[Job]:
-    out = []
-    for org in cfg["ats"].get("greenhouse", []):
-        for r in get_json(get, f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs?content=true").get("jobs", []):
-            out.append(mk("greenhouse", "ats", f"{org}:{r['id']}", title=r.get("title", ""), company=org,
-                          location=(r.get("location") or {}).get("name", ""), url=r.get("absolute_url", ""),
-                          posted=iso_date(r.get("first_published") or r.get("updated_at")),
-                          description=text(html.unescape(r.get("content") or ""))))
-    return out
+    def org_jobs(org):
+        rows = get_json(get, f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs?content=true").get("jobs", [])
+        return [mk("greenhouse", "ats", f"{org}:{r['id']}", title=r.get("title", ""), company=org,
+                   location=(r.get("location") or {}).get("name", ""), url=r.get("absolute_url", ""),
+                   posted=iso_date(r.get("first_published") or r.get("updated_at")),
+                   description=text(html.unescape(r.get("content") or ""))) for r in rows]
+    return each_org(cfg["ats"].get("greenhouse", []), org_jobs)
 
 
 def src_ashby(cfg, get: Get) -> list[Job]:
-    out = []
-    for org in cfg["ats"].get("ashby", []):
+    def org_jobs(org):
+        out = []
         data = get_json(get, f"https://api.ashbyhq.com/posting-api/job-board/{org}?includeCompensation=true")
         for r in data.get("jobs", []):
             loc = r.get("location") or ""
@@ -452,23 +489,23 @@ def src_ashby(cfg, get: Get) -> list[Job]:
             out.append(mk("ashby", "ats", f"{org}:{r['id']}", title=r.get("title", ""), company=org, location=loc,
                           url=r.get("jobUrl", ""), posted=iso_date(r.get("publishedAt")), salary=comp,
                           description=text(r.get("descriptionPlain") or r.get("descriptionHtml"))))
-    return out
+        return out
+    return each_org(cfg["ats"].get("ashby", []), org_jobs)
 
 
 def src_lever(cfg, get: Get) -> list[Job]:
-    out = []
-    for org in cfg["ats"].get("lever", []):
-        for r in get_json(get, f"https://api.lever.co/v0/postings/{org}?mode=json"):
-            out.append(mk("lever", "ats", f"{org}:{r['id']}", title=r.get("text", ""), company=org,
-                          location=(r.get("categories") or {}).get("location", ""), url=r.get("hostedUrl", ""),
-                          posted=iso_date(r.get("createdAt")),
-                          description=text(r.get("descriptionPlain") or r.get("description"))))
-    return out
+    def org_jobs(org):
+        return [mk("lever", "ats", f"{org}:{r['id']}", title=r.get("text", ""), company=org,
+                   location=(r.get("categories") or {}).get("location", ""), url=r.get("hostedUrl", ""),
+                   posted=iso_date(r.get("createdAt")),
+                   description=text(r.get("descriptionPlain") or r.get("description")))
+                for r in get_json(get, f"https://api.lever.co/v0/postings/{org}?mode=json")]
+    return each_org(cfg["ats"].get("lever", []), org_jobs)
 
 
 def src_workable(cfg, get: Get) -> list[Job]:
-    out = []
-    for org in cfg["ats"].get("workable", []):
+    def org_jobs(org):
+        out = []
         data = get_json(get, f"https://apply.workable.com/api/v1/widget/accounts/{org}?details=true")
         rows: dict[str, list[dict]] = {}
         for r in data.get("jobs", []):  # the widget returns one row per country: merge them
@@ -481,7 +518,8 @@ def src_workable(cfg, get: Get) -> list[Job]:
                           company=data.get("name") or org, location=", ".join(countries) + remote,
                           url=r.get("url", ""), posted=iso_date(r.get("published_on")),
                           description=text(r.get("description"))))
-    return out
+        return out
+    return each_org(cfg["ats"].get("workable", []), org_jobs)
 
 
 SOURCES: dict[str, Callable] = {
@@ -553,6 +591,9 @@ def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None 
         t0 = time.monotonic()
         try:
             jobs = fn(cfg, get)
+        except PartialFetch as e:
+            stat["error"] = f"partial: {e}"
+            jobs = e.jobs
         except Exception as e:  # noqa: BLE001 — one broken source must not stop the run
             stat["error"] = f"{type(e).__name__}: {e}"
             continue

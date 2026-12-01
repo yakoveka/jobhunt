@@ -40,7 +40,8 @@ wwr_categories = ["remote-back-end-programming-jobs", "remote-full-stack-program
 remotive_categories = ["software-dev", "devops"]
 workingnomads = true
 jobicy_industries = ["dev"]
-hn = true                       # Hacker News "Who is hiring", latest monthly thread
+jobicy_geos = ["emea", "anywhere"]   # one call per region (slugs: jobicy.com/api/v2/remote-jobs?get=locations); [] = one unfiltered call
+hn = true                      # Hacker News "Who is hiring", latest monthly thread
 habr_queries = ["python", "devops"]   # Habr Career (Russian-speaking market)
 # hh.ru-family job site, on-site and remote listings of one country. Area ids: api.hh.ru/areas/countries
 # (28 Georgia, 40 Kazakhstan…); role ids: api.hh.ru/professional_roles (96 developer, 160 DevOps, 104 team lead, 125 CTO).
