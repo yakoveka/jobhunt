@@ -41,16 +41,19 @@ remotive_categories = ["software-dev", "devops"]
 workingnomads = true
 jobicy_industries = ["dev"]
 hn = true                       # Hacker News "Who is hiring", latest monthly thread
-habr_queries = []               # Habr Career (Russian-speaking market), e.g. ["python", "devops"]
+habr_queries = ["python", "devops"]   # Habr Career (Russian-speaking market)
 # hh.ru-family job site, on-site and remote listings of one country. Area ids: api.hh.ru/areas/countries
 # (28 Georgia, 40 Kazakhstan…); role ids: api.hh.ru/professional_roles (96 developer, 160 DevOps, 104 team lead, 125 CTO).
 headhunter_host = "headhunter.ge"   # hh.ru, hh.kz, rabota.by… (the site that covers the area)
 headhunter_area = "28"
-headhunter_roles = []               # e.g. [96, 160]; empty = off
+headhunter_roles = [96, 160]        # empty = off
+# getmatch.ru (Russian-speaking market): the query string of a filtered getmatch.ru/vacancies URL, one per search:
+# "l=relocate" = relocation abroad; add "&se=senior" for senior roles only.
+getmatch_queries = ["l=relocate"]
 
 [ats]
 # Companies whose public ATS feeds are read directly. Grow this list via /jobs weekly; drop orgs that never match.
 greenhouse = ["gitlab", "cloudflare", "elastic", "grafanalabs", "mozilla", "wikimedia", "canonical", "vercel"]
 ashby = ["posthog", "supabase", "linear", "sentry", "zapier", "railway"]
-lever = []
-workable = []
+lever = ["spotify"]
+workable = ["emerging-travel-group"]

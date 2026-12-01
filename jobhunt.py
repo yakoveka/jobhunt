@@ -391,6 +391,44 @@ def src_headhunter(cfg, get: Get) -> list[Job]:
     return out
 
 
+GETMATCH_PER_PAGE = 100
+GETMATCH_PAUSE_S = 1.0     # between vacancy-page requests
+GETMATCH_DESC = re.compile(r'<section class="b-vacancy-description[^"]*">(.*?)</section>', re.S)
+
+
+def _getmatch_job(r: dict) -> Job:
+    loc = ", ".join(f"{i['label']} ({i['format'].replace('relocation_company', 'relocation')})"
+                    for i in r.get("location_items") or [])
+    return mk("getmatch", "getmatch", r["id"], title=r.get("position", ""), company=(r.get("company") or {}).get("name", ""),
+              location=loc, url="https://getmatch.ru" + r["url"], posted=iso_date(r.get("published_at")),
+              salary=(r.get("salary_description") or "").replace("‍", ""),
+              tags=[s["name"] for s in r.get("skills_objects") or []], description=text(r.get("offer_description")))
+
+
+def src_getmatch(cfg, get: Get) -> list[Job]:
+    """getmatch.ru (Russian-speaking IT market). Each `getmatch_queries` entry is the query string of a filtered
+    getmatch.ru/vacancies URL; the public /api/offers endpoint takes the same parameters. It returns a short summary
+    only, so the full text is read from the vacancy page, fetched only for titles the prefilter keeps."""
+    f = cfg["filters"]
+    out, ids = [], set()
+    for q in cfg["boards"].get("getmatch_queries", []):
+        offset, total = 0, 1
+        while offset < total:
+            res = get_json(get, f"https://getmatch.ru/api/offers?{q}&limit={GETMATCH_PER_PAGE}&offset={offset}")
+            total, offset = res["meta"]["total"], offset + GETMATCH_PER_PAGE
+            for r in res["offers"]:
+                if r["id"] in ids:
+                    continue
+                ids.add(r["id"])
+                j = _getmatch_job(r)
+                if re.search(f["title_role"], j["title"], re.I) and not re.search(f["title_exclude"], j["title"], re.I):
+                    time.sleep(GETMATCH_PAUSE_S)
+                    m = GETMATCH_DESC.search(get(j["url"]).decode("utf-8", "replace"))
+                    j["description"] = text(m.group(1)) if m else j["description"]
+                out.append(j)
+    return out
+
+
 def src_greenhouse(cfg, get: Get) -> list[Job]:
     out = []
     for org in cfg["ats"].get("greenhouse", []):
@@ -449,7 +487,7 @@ def src_workable(cfg, get: Get) -> list[Job]:
 SOURCES: dict[str, Callable] = {
     "remoteok": src_remoteok, "himalayas": src_himalayas, "wwr": src_wwr, "remotive": src_remotive,
     "workingnomads": src_workingnomads, "jobicy": src_jobicy, "hn": src_hn, "habr": src_habr,
-    "headhunter": src_headhunter, "greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever, "workable": src_workable,
+    "headhunter": src_headhunter, "getmatch": src_getmatch, "greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever, "workable": src_workable,
 }
 # Which config key switches each source on (a truthy bool or a non-empty list).
 SOURCE_KEYS = {
@@ -457,6 +495,7 @@ SOURCE_KEYS = {
     "wwr": ("boards", "wwr_categories"), "remotive": ("boards", "remotive_categories"),
     "workingnomads": ("boards", "workingnomads"), "jobicy": ("boards", "jobicy_industries"),
     "hn": ("boards", "hn"), "habr": ("boards", "habr_queries"), "headhunter": ("boards", "headhunter_roles"),
+    "getmatch": ("boards", "getmatch_queries"),
     "greenhouse": ("ats", "greenhouse"), "ashby": ("ats", "ashby"), "lever": ("ats", "lever"),
     "workable": ("ats", "workable"),
 }
@@ -483,8 +522,8 @@ def reject_reason(j: Job, cfg, today: dt.date) -> str | None:
     if j["kind"] in ("ats", "hn") and not (rx("location_allow", j["location"]) or rx("text_allow", j["description"])):
         return "location"
     if j["posted"]:
-        # hh search drops closed vacancies, so a listed one is still open, like a role on a company's own board.
-        limit = cfg["max_age_days_ats"] if j["kind"] in ("ats", "hn", "hh") else cfg["max_age_days"]
+        # hh and getmatch list only open vacancies, so a listed one is still open, like a role on a company's own board.
+        limit = cfg["max_age_days_ats"] if j["kind"] in ("ats", "hn", "hh", "getmatch") else cfg["max_age_days"]
         if (today - dt.date.fromisoformat(j["posted"])).days > limit:
             return "age"
     hi = j["salary_max_usd"]

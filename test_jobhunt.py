@@ -145,6 +145,27 @@ class TestNormalizers(unittest.TestCase):
         with self.assertRaises(ValueError):
             jh.src_headhunter({**CFG, "boards": {"headhunter_roles": [96]}}, get)
 
+    def test_getmatch_reads_offers_and_fetches_pages_for_kept_titles(self):
+        offer = {"id": 1, "position": "Senior Go/PHP Developer", "company": {"name": "Mayflower"},
+                 "url": "/vacancies/1-senior-go-php-developer", "published_at": "2026-11-25T12:30:39.150310",
+                 "salary_description": "от 5 500 €/‍мес на руки", "skills_objects": [{"name": "PHP"}, {"name": "Go"}],
+                 "location_items": [{"label": "Лимассол (Кипр)", "format": "office"},
+                                    {"label": "Лимассол (Кипр)", "format": "relocation_company"}],
+                 "offer_description": "<b>Что делать:</b> PHP"}
+        junior = {**offer, "id": 2, "position": "Junior Go Developer", "url": "/vacancies/2-junior"}
+        page = b'<section class="b-vacancy-stack">PHP</section><section class="b-vacancy-description markdown"><p>Kafka &amp; Go</p></section>'
+        get = FakeGet({"api/offers": {"meta": {"total": 2}, "offers": [offer, junior, offer]}, "/vacancies/1-": page})
+        with unittest.mock.patch.object(jh, "GETMATCH_PAUSE_S", 0):
+            a, b = jh.src_getmatch({**CFG, "boards": {"getmatch_queries": ["l=relocate"]}}, get)
+        self.assertEqual((a["id"], a["kind"], a["company"]), ("getmatch:1", "getmatch", "Mayflower"))
+        self.assertEqual(a["location"], "Лимассол (Кипр) (office), Лимассол (Кипр) (relocation)")
+        self.assertEqual(a["url"], "https://getmatch.ru/vacancies/1-senior-go-php-developer")
+        self.assertEqual((a["posted"], a["salary"], a["tags"]), ("2026-11-25", "от 5 500 €/мес на руки", ["PHP", "Go"]))
+        self.assertEqual(a["description"], "Kafka & Go")
+        self.assertEqual(b["description"], "Что делать: PHP")  # junior title: summary only, no page request
+        self.assertEqual(get.calls, ["https://getmatch.ru/api/offers?l=relocate&limit=100&offset=0",
+                                     "https://getmatch.ru/vacancies/1-senior-go-php-developer"])
+
     def test_remoteok_skips_legal_row_and_reads_salary(self):
         get = FakeGet({"remoteok.com": [
             {"legal": "terms"},
@@ -322,6 +343,8 @@ class TestFilter(unittest.TestCase):
                           "monthly HN thread uses the long window")
         self.assertIsNone(self.reason(job(kind="hh", location="Тбилиси (on-site)", posted="2026-10-01")),
                           "hh search only lists open vacancies: long window, no location_allow needed")
+        self.assertIsNone(self.reason(job(kind="getmatch", location="Кипр (relocation)", posted="2026-10-01")),
+                          "getmatch only lists open vacancies too")
         self.assertIsNone(self.reason(job(posted="")), "unknown date is kept")
 
     def test_salary_floor_only_on_known_annual_usd(self):
