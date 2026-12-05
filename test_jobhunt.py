@@ -1365,6 +1365,17 @@ class TestYC(unittest.TestCase):
         self.assertIsNone(jh.reject_reason(job(kind="yc", location="San Francisco",
                                                description="We use PHP. Relocation offered."), CFG, TODAY))
 
+    def test_yc_title_only_post_reaches_triage_as_snippet(self):
+        # Most YC posts link off-site with no text: only the title filter can judge them.
+        get = FakeGet({"jobstories.json": [9], "/item/9.json": {
+            "id": 9, "type": "job", "title": "Autostep (YC P26) Is Hiring – AI/Software Engineering Contractor",
+            "url": "https://jobs.dover.com/autostep/1", "time": 1793485525}})
+        with unittest.mock.patch.object(jh, "YC_PAUSE_S", 0):
+            j = jh.src_yc(CFG, get)[0]
+        self.assertTrue(j["snippet"])
+        self.assertIsNone(jh.reject_reason(j, CFG, TODAY))
+        self.assertEqual(jh.reject_reason({**j, "title": "Product Designer"}, CFG, TODAY), "title")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -499,7 +499,8 @@ def src_yc(cfg, get: Get) -> list[Job]:
                 except Exception:  # noqa: BLE001
                     pass
         out.append(mk("yc", "yc", i, title=role, company=p["company"], location=p["place"], url=url,
-                      posted=iso_date(item.get("time")), tags=[p["batch"]] if p["batch"] else [], description=desc))
+                      posted=iso_date(item.get("time")), tags=[p["batch"]] if p["batch"] else [], description=desc,
+                      snippet=not desc))
     return out
 
 
@@ -694,6 +695,9 @@ def reject_reason(j: Job, cfg, today: dt.date) -> str | None:
     rx = lambda key, s: re.search(f[key], s, re.I)  # noqa: E731
     if not rx("title_role", j["title"]) or rx("title_exclude", j["title"]):
         return "title"
+    # Most YC posts link off-site with no text: past the title filter, the agent fetches the page and judges it.
+    if j["kind"] == "yc" and not j["description"]:
+        return None
     blob = " ".join([j["title"], " ".join(j["tags"]), j["description"][:4000]])
     if not rx("stack", blob):
         return "stack"
