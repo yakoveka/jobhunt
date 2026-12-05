@@ -1293,5 +1293,62 @@ class TestAdzuna(unittest.TestCase):
         self.assertEqual(get.calls, [])
 
 
+class TestYC(unittest.TestCase):
+    def test_parse_yc_title(self):
+        for title, want in [
+            ("Acme (YC W24) Is Hiring a Senior Backend Engineer",
+             {"company": "Acme", "batch": "YC W24", "role": "Senior Backend Engineer", "place": ""}),
+            ("Foo Labs (YC S21) is hiring engineers in London",
+             {"company": "Foo Labs", "batch": "YC S21", "role": "engineers", "place": "London"}),
+            ("Bar (YC W24) Is Hiring Founding Engineers (Remote)",
+             {"company": "Bar", "batch": "YC W24", "role": "Founding Engineers", "place": "Remote"}),
+            ("Baz (YC S19) – Staff Engineer",
+             {"company": "Baz", "batch": "YC S19", "role": "Staff Engineer", "place": ""}),
+            ("We're hiring", {"company": "", "batch": "", "role": "We're hiring", "place": ""}),
+        ]:
+            with self.subTest(title=title):
+                self.assertEqual(jh.parse_yc_title(title), want)
+
+    def test_src_yc_maps_items_and_skips_dead(self):
+        get = FakeGet({
+            "jobstories.json": [1, 2, 3],
+            "/item/1.json": {"id": 1, "type": "job", "title": "Acme (YC W24) Is Hiring a Backend Engineer",
+                             "url": "https://acme.example/jobs/1", "time": 1793485525,
+                             "text": "<p>We use Node. Remote in Europe.</p>"},
+            "/item/2.json": {"id": 2, "type": "job", "dead": True, "title": "Dead (YC W24) Is Hiring"},
+            "/item/3.json": None,
+        })
+        with unittest.mock.patch.object(jh, "YC_PAUSE_S", 0):
+            jobs = jh.src_yc(CFG, get)
+        self.assertEqual([j["id"] for j in jobs], ["yc:1"])
+        j = jobs[0]
+        self.assertEqual(j["company"], "Acme")
+        self.assertEqual(j["title"], "Backend Engineer")
+        self.assertEqual(j["tags"], ["YC W24"])
+        self.assertEqual(j["description"], "We use Node. Remote in Europe.")
+
+    def test_src_yc_fetches_page_only_when_robots_allow(self):
+        job_url = "https://www.ycombinator.com/companies/acme/jobs/abc-backend-engineer"
+        item = {"id": 7, "type": "job", "title": "Acme (YC W24) Is Hiring a Backend Engineer", "url": job_url,
+                "time": 1793485525}
+        page = b"<html><body><p>Acme builds things.</p></body></html>"
+        deny = b"User-agent: *\nDisallow: /companies/\n"
+        allow = b"User-agent: *\nAllow: /\n"
+        for robots, want_desc in ((deny, ""), (allow, "Acme builds things.")):
+            with self.subTest(robots=robots):
+                get = FakeGet({"jobstories.json": [7], "/item/7.json": item, "robots.txt": robots,
+                               "abc-backend-engineer": page})
+                with unittest.mock.patch.object(jh, "YC_PAUSE_S", 0):
+                    jobs = jh.src_yc(CFG, get)
+                self.assertEqual(jobs[0]["description"], want_desc)
+                self.assertEqual(sum("abc-backend-engineer" in u for u in get.calls), 1 if robots is allow else 0)
+
+    def test_yc_location_rule(self):
+        self.assertEqual(jh.reject_reason(job(kind="yc", location="San Francisco", description="We use PHP."),
+                                          CFG, TODAY), "location")
+        self.assertIsNone(jh.reject_reason(job(kind="yc", location="San Francisco",
+                                               description="We use PHP. Relocation offered."), CFG, TODAY))
+
+
 if __name__ == "__main__":
     unittest.main()

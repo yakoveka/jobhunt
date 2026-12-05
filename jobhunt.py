@@ -47,6 +47,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.robotparser
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
@@ -449,6 +450,59 @@ def src_adzuna(cfg, get: Get) -> list[Job]:
     return list(out.values())
 
 
+YC_PAUSE_S = 0.2           # between item requests
+YC_TITLE = re.compile(r"^(?P<company>.+?)\s*\((?P<batch>YC [A-Z]\d{2})\)\s*(?:[-–—:|]\s*)?"
+                      r"(?:is\s+hiring\b\s*(?:an?\s+)?)?(?P<role>.*)$", re.I)
+
+
+def parse_yc_title(title: str) -> dict:
+    """'Acme (YC W24) Is Hiring a Senior Backend Engineer' → company, batch, role and place."""
+    m = YC_TITLE.match(title)
+    if not m:
+        return {"company": "", "batch": "", "role": title, "place": ""}
+    role, place = m.group("role").strip(), ""
+    if pm := re.match(r"^(.*?)\s*\((.+)\)$", role):
+        role, place = pm.group(1), pm.group(2)
+    elif pm := re.match(r"^(.*?)\s+in\s+([A-Z].*)$", role):
+        role, place = pm.group(1), pm.group(2)
+    return {"company": m.group("company").strip(), "batch": m.group("batch"),
+            "role": role.strip(" :-–—|"), "place": place.strip()}
+
+
+def src_yc(cfg, get: Get) -> list[Job]:
+    """YC company jobs from the Hacker News jobstories API. The page is read only for kept titles without text."""
+    out: list[Job] = []
+    robots: urllib.robotparser.RobotFileParser | None = None
+    robots_read = False
+    for n, i in enumerate(get_json(get, "https://hacker-news.firebaseio.com/v0/jobstories.json")):
+        if n:
+            time.sleep(YC_PAUSE_S)
+        item = get_json(get, f"https://hacker-news.firebaseio.com/v0/item/{i}.json")
+        if not item or item.get("dead") or item.get("deleted") or item.get("type") != "job":
+            continue
+        title = item.get("title", "")
+        p = parse_yc_title(title)
+        role = p["role"] or title
+        url = item.get("url") or f"https://news.ycombinator.com/item?id={i}"
+        desc = text(item.get("text"))
+        if not desc and "ycombinator.com" in url and re.search(cfg["filters"]["title_role"], title, re.I):
+            if not robots_read:  # once per call; a failed read means no page fetch, not a failed source
+                robots_read = True
+                try:
+                    robots = urllib.robotparser.RobotFileParser()
+                    robots.parse(get("https://www.ycombinator.com/robots.txt").decode("utf-8", "replace").splitlines())
+                except Exception:  # noqa: BLE001
+                    robots = None
+            if robots and robots.can_fetch("jobhunt", url):
+                try:
+                    desc = text(get(url).decode("utf-8", "replace"))
+                except Exception:  # noqa: BLE001
+                    pass
+        out.append(mk("yc", "yc", i, title=role, company=p["company"], location=p["place"], url=url,
+                      posted=iso_date(item.get("time")), tags=[p["batch"]] if p["batch"] else [], description=desc))
+    return out
+
+
 HH_STATE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
 HH_PER_PAGE = 100
 HH_MAX_PAGES = 5
@@ -614,7 +668,7 @@ SOURCES: dict[str, Callable] = {
     "remoteok": src_remoteok, "himalayas": src_himalayas, "wwr": src_wwr, "remotive": src_remotive,
     "workingnomads": src_workingnomads, "jobicy": src_jobicy, "hn": src_hn, "habr": src_habr,
     "headhunter": src_headhunter, "getmatch": src_getmatch, "greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever, "workable": src_workable,
-    "adzuna": src_adzuna,
+    "adzuna": src_adzuna, "yc": src_yc,
 }
 # Which config key switches each source on (a truthy bool or a non-empty list).
 SOURCE_KEYS = {
@@ -624,7 +678,7 @@ SOURCE_KEYS = {
     "hn": ("boards", "hn"), "habr": ("boards", "habr_queries"), "headhunter": ("boards", "headhunter_roles"),
     "getmatch": ("boards", "getmatch_queries"),
     "greenhouse": ("ats", "greenhouse"), "ashby": ("ats", "ashby"), "lever": ("ats", "lever"),
-    "workable": ("ats", "workable"), "adzuna": ("boards", "adzuna_queries"),
+    "workable": ("ats", "workable"), "adzuna": ("boards", "adzuna_queries"), "yc": ("boards", "yc"),
 }
 
 
@@ -645,8 +699,8 @@ def reject_reason(j: Job, cfg, today: dt.date) -> str | None:
         return "stack"
     if rx("location_exclude", j["location"]):
         return "location"
-    # ATS feeds and HN mix onsite roles in: require an allowed location, or a relocation/visa phrase in the text.
-    if j["kind"] in ("ats", "hn") and not (rx("location_allow", j["location"]) or rx("text_allow", j["description"])):
+    # ATS feeds and HN/YC mix onsite roles in: require an allowed location, or a relocation/visa phrase in the text.
+    if j["kind"] in ("ats", "hn", "yc") and not (rx("location_allow", j["location"]) or rx("text_allow", j["description"])):
         return "location"
     if j["posted"]:
         # hh and getmatch list only open vacancies, so a listed one is still open, like a role on a company's own board.
