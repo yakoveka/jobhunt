@@ -54,9 +54,11 @@ getmatch_queries = ["l=relocate"]
 yc = true                      # Y Combinator companies' job posts (Hacker News jobs API)
 # Adzuna job search API, one country (at au be br ca ch de es fr gb in it mx nl nz pl sg us za), 2 pages per query.
 # Needs a key in the macOS Keychain (SETUP.md → Adzuna); off until you add queries, e.g. ["backend", "devops"].
-# Each query costs 1–2 API calls per run: the free key's 25 calls a month don't cover a daily run.
+# Each query costs 1–2 API calls per run: the free key's 25 calls a month don't cover a daily run, so on it
+# set adzuna_weekdays = ["mon"] (one query: ~4–10 calls a month). Empty = every day.
 adzuna_country = "nl"
 adzuna_queries = []
+adzuna_weekdays = []
 
 [ats]
 # Companies whose public ATS feeds are read directly. Grow this list via /jobs weekly; drop orgs that never match.

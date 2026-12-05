@@ -426,8 +426,17 @@ def _adzuna_job(r: dict, country_name: str, currency: str) -> Job:
               description=text(r.get("description")), snippet=True)
 
 
+def weekday() -> str:
+    """Today's weekday as 'mon' … 'sun'."""
+    return dt.date.today().strftime("%a").lower()
+
+
 def src_adzuna(cfg, get: Get) -> list[Job]:
-    """Adzuna country search API. The app id/key come from the keychain via `secret` and are redacted from errors."""
+    """Adzuna country search API. The app id/key come from the keychain via `secret` and are redacted from errors.
+    `adzuna_weekdays` (e.g. ["mon"]) limits the calls to those days, for small API quotas."""
+    days = [d.lower() for d in cfg["boards"].get("adzuna_weekdays", [])]
+    if days and weekday() not in days:
+        return []
     country = cfg["boards"].get("adzuna_country", "nl")
     if country not in ADZUNA_COUNTRIES:
         raise ValueError(f"adzuna_country {country!r} not supported")

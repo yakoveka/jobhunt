@@ -95,7 +95,7 @@ security add-generic-password -s jobhunt -a adzuna_app_id -w
 security add-generic-password -s jobhunt -a adzuna_app_key -w
 ```
 
-Set `adzuna_country` and `adzuna_queries` in `sources.toml`. The keys are read at fetch time and redacted from every error message; `JOBHUNT_ADZUNA_APP_ID` / `JOBHUNT_ADZUNA_APP_KEY` override them (other OSes, tests).
+Set `adzuna_country` and `adzuna_queries` in `sources.toml`; on the free key, keep one query and set `adzuna_weekdays = ["mon"]` so it's called once a week. The keys are read at fetch time and redacted from every error message; `JOBHUNT_ADZUNA_APP_ID` / `JOBHUNT_ADZUNA_APP_KEY` override them (other OSes, tests).
 
 ## 6. Schedule the daily run
 

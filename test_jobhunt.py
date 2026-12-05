@@ -1313,6 +1313,17 @@ class TestAdzuna(unittest.TestCase):
         self.assertEqual([j["id"] for j in jobs], ["adzuna:1", "adzuna:2", "adzuna:3"])
         self.assertEqual(len(get.calls), 2, "a short first page ends each query")
 
+    def test_weekdays_limit_calls(self):
+        get = FakeGet({"/search/1?": {"results": []}})
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "fakeid",
+                                                   "JOBHUNT_ADZUNA_APP_KEY": "fakekey"}):
+            with unittest.mock.patch.object(jh, "weekday", return_value="tue"):
+                self.assertEqual(jh.src_adzuna(self.cfg(adzuna_weekdays=["mon"]), get), [])
+                self.assertEqual(get.calls, [], "no API call on a day that isn't listed")
+            with unittest.mock.patch.object(jh, "weekday", return_value="mon"):
+                jh.src_adzuna(self.cfg(adzuna_weekdays=["Mon"]), get)
+        self.assertEqual(len(get.calls), 1)
+
     def test_missing_key_raises_without_requests(self):
         get = FakeGet({})
         with unittest.mock.patch.object(jh, "secret", return_value=None):
