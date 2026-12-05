@@ -1171,6 +1171,20 @@ class TestDemand(unittest.TestCase):
         self.assertTrue(bullets["bullet b"]["stale"])
         self.assertFalse(bullets["bullet a"]["stale"])
 
+    def test_demand_cli_writes_file(self):
+        hunt, cfg = self.root / "hunt", self.root / "config.toml"
+        jh.init(hunt, cfg, TODAY)
+        write_scored(self.state, "2026-10-30", [answer(id="a")])
+        (app_note(hunt / "applications", "2026-10-29-acme", status="drafted").parent / "cv.html").write_text(
+            '<li data-src="profile: identity"></li>')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = jh.main(["--config", str(cfg), "demand", "--state", str(self.state), "--date", "2026-11-01"])
+        self.assertEqual(rc, 0)
+        md = (hunt / "market" / "demand.md").read_text(encoding="utf-8")
+        self.assertIn("## Asked for (last 90 days, 1 listings)", md)
+        self.assertIn("## CV bullet usage (1 tailored CVs", md)
+
     def test_sort_by_gap_weight(self):
         req = lambda skill, met: {"text": skill, "must": True, "met": met, "skill": skill, "evidence": ""}  # noqa: E731
         write_scored(self.state, "2026-11-01", [
