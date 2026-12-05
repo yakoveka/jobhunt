@@ -14,10 +14,10 @@
   jobhunt.py dashboard [--apps D] [--out F] [--date YYYY-MM-DD]
       Read applications/*/job.md frontmatter and write <hunt_dir>/dashboard.md (KPIs, sent-by-date
       chart, outcome Sankey, what needs action). Stamps a missing `applied` date on sent+ notes.
-  jobhunt.py score [--state D] [--apps D] [--out F] [--date YYYY-MM-DD]
+  jobhunt.py score [--state D] [--apps D] [--out F] [--date YYYY-MM-DD] [--id ID]
       Validate the agent's answers in <state>/scored/*.jsonl, add each up (weights + caps), and write the backlog
       (<hunt_dir>/backlog.md + a ranked TSV on stdout): scored in the last 21 days, not drafted, dismissed or
-      already applied to. Exits 1 when today's answers have invalid lines.
+      already applied to. Exits 1 when today's answers have invalid lines. --id prints one listing's breakdown.
   jobhunt.py check [DIR …] [--apps D] [--date YYYY-MM-DD]
       Fact-check drafted cv.html / cover-letter.html (default: today's application folders) against the profile
       and cv-master.html: unbacked numbers, names, credentials, CV bullets without data-src. Writes
@@ -1741,6 +1741,7 @@ def main(argv=None) -> int:
     s.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
     s.add_argument("--out", type=Path, help="default: <hunt_dir>/backlog.md")
     s.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    s.add_argument("--id", help="print one listing's breakdown (for fit.md) instead of the backlog")
     c = sub.add_parser("check")
     c.add_argument("dirs", nargs="*", help="application folders or names under --apps; default: today's drafts")
     c.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
@@ -1791,6 +1792,14 @@ def main(argv=None) -> int:
         records, problems = load_scored(a.state)
         for problem in problems:
             print(problem, file=sys.stderr)
+        if a.id:
+            if a.id not in records:
+                print(f"no scored answer for id {a.id}", file=sys.stderr)
+                return 1
+            s = score_answer(records[a.id]["answer"])
+            print(f"score {s['score']} · {s['bucket']} · {s['coverage']}")
+            print("\n".join(s["lines"]))
+            return 0
         rows, counts = backlog(records, a.apps or hunt / "applications", a.date)
         out = a.out or hunt / "backlog.md"
         out.write_text(render_backlog(rows, counts, a.date), encoding="utf-8")

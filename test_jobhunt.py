@@ -674,6 +674,22 @@ class TestBacklog(unittest.TestCase):
             self.assertEqual(jh.main(["--config", str(cfg), "score", "--state", str(self.state),
                                       "--date", "2026-11-01"]), 0)
 
+    def test_score_id_prints_breakdown_even_when_drafted(self):
+        hunt, cfg = self.root / "hunt", self.root / "config.toml"
+        jh.init(hunt, cfg, TODAY)
+        write_scored(self.state, "2026-11-01", [answer(id="a", location="stretch")])
+        app_note(hunt / "applications", "2026-11-01-a", company="Acme", job_id="a")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = jh.main(["--config", str(cfg), "score", "--state", str(self.state), "--date", "2026-11-01",
+                          "--id", "a"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 0)
+        self.assertTrue(lines[0].startswith("score 69 · ask_first · "), lines[0])
+        self.assertIn("Capped at 69: location near-miss: ask first", lines)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(jh.main(["--config", str(cfg), "score", "--state", str(self.state), "--id", "nope"]), 1)
+
 
 class TestRun(unittest.TestCase):
     def test_run_dedupes_across_sources_and_runs_and_writes_outputs(self):
