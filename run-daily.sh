@@ -55,9 +55,10 @@ fi
 ADD=(--add-dir "$STATE" --add-dir "${CONFIG:h}")
 for d in "${(@)DIRS[2,-1]}"; do ADD+=(--add-dir "$d"); done
 
+# Bash is limited to jobhunt.py (score, check, demand); any other command is denied, since -p can't prompt.
 run_claude() {  # $1 = slash command
   ( cd "$HUNT" && "$CLAUDE" -p "$1" --model opus --effort high --permission-mode acceptEdits \
-      --allowedTools "Read Write Edit Glob Grep WebFetch WebSearch" --disallowedTools "Bash" \
+      --allowedTools "Read Write Edit Glob Grep WebFetch WebSearch Bash(python3 ~/.claude/skills/jobs/jobhunt.py *)" \
       "${ADD[@]}" --name "jobs-${1#/jobs }-$TODAY" )
 }
 
@@ -68,9 +69,13 @@ if [[ $(date +%u) == 1 ]]; then
   run_claude "/jobs weekly" || notify "weekly review failed, see $LOG"
 fi
 
+# Recompute the backlog from whatever answers the run left, and re-check today's drafts.
+"$PY" -B "$HERE/jobhunt.py" score --state "$STATE" >/dev/null || notify "invalid answer lines today, see $LOG"
+CHECK=$("$PY" -B "$HERE/jobhunt.py" check --date "$TODAY" | tee /dev/stderr | grep -E '^CHECK [1-9]')
 "$PY" -B "$HERE/jobhunt.py" render || notify "PDF render failed, see $LOG"
 "$PY" -B "$HERE/jobhunt.py" dashboard || notify "dashboard failed, see $LOG"
 
 SUMMARY=$(print -r -- "$OUT" | grep -E '^JOBS:' | tail -1)
-notify "${SUMMARY:-daily run finished} · open daily/$TODAY.md"
+CLAIMS=${${CHECK#CHECK }%% to check*}
+notify "${SUMMARY:-daily run finished}${CLAIMS:+ · $CLAIMS claims to check} · open daily/$TODAY.md"
 echo "=== $(date '+%F %T') done"

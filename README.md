@@ -3,9 +3,9 @@
 A job-search assistant that runs on your Mac with [Claude Code](https://claude.com/claude-code). Every morning it:
 
 1. pulls fresh listings from public job boards and company career pages,
-2. scores each one against **your** criteria (stack, seniority, pay, location, hard-nos),
-3. fully drafts the best 3–5 applications: a tailored CV and cover letter (as PDFs), plus fit notes with screening answers and the exact steps to apply,
-4. drafts follow-up messages for applications that went quiet,
+2. scores each one against **your** criteria (requirements met, role, location, seniority, pay, hard-nos): the agent judges each factor and code adds up the points, so scores don't drift,
+3. fully drafts the best 3–5 applications from today's listings and a 21-day backlog of good ones not drafted yet: a tailored CV and cover letter (as PDFs), plus fit notes with screening answers and the exact steps to apply, then fact-checks every number and name in them against your profile,
+4. drafts follow-up messages for applications that went quiet, and prep notes before each interview,
 5. updates a pipeline dashboard and sends you a notification.
 
 **It never applies, emails or messages anyone.** You review the drafts and send them yourself.
@@ -19,16 +19,20 @@ flowchart LR
   L[launchd, daily] --> F[jobhunt.py fetch<br/>public sources, prefilter, dedupe]
   F --> T[~/.local/state/jobhunt/new/date.tsv + .jsonl]
   T --> C["claude -p /jobs daily"]
+  C --> S[scored/date.jsonl: per-factor answers]
+  S --> K[jobhunt.py score → ranking + backlog.md]
+  K --> C
   C --> D[daily/date.md digest]
   C --> A[applications/dir: job.md, fit.md, cv.html, cover-letter.html]
-  A --> R[jobhunt.py render → PDFs]
+  A --> X[jobhunt.py check → check.md]
+  X --> R[jobhunt.py render → PDFs]
   R --> B[jobhunt.py dashboard → dashboard.md]
   B --> N[macOS notification]
-  C -. Mondays .-> W[market/week.md: funnel review + targeting proposals]
+  C -. Mondays .-> W[jobhunt.py demand + market/week.md: funnel review + targeting proposals]
 ```
 
-- `jobhunt.py`: stdlib-only Python. It fetches, prefilters, dedupes, renders PDFs and builds the dashboard. It never judges fit.
-- `SKILL.md`: the `/jobs` Claude Code skill that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `status`).
+- `jobhunt.py`: stdlib-only Python. It fetches, prefilters, dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, renders PDFs and builds the dashboard. It never judges fit.
+- `SKILL.md`: the `/jobs` Claude Code skill that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `prep <application>`, `offer <application>`, `gaps`, `status`).
 - `run-daily.sh` + `install.sh`: the daily schedule (launchd).
 - `templates/`: what your hunt dir starts from, filled with an example persona.
 
@@ -44,8 +48,10 @@ Your data lives in a **hunt dir** that you choose, outside this repo. Nothing pe
   sources.toml           which boards/companies to fetch and the loose prefilter
   inbox.md               your notes on the day ("applied to Acme", "rejected by X"); the next daily run applies them
   daily/                 one digest per day
-  applications/<date>-<company>-<role>/   job.md (tracker entry), fit.md (incl. form answers), cv.html/.pdf, cover-letter.html/.pdf
-  market/                weekly reviews
+  applications/<date>-<company>-<role>/   job.md (tracker entry), fit.md (incl. form answers, offer), cv.html/.pdf, cover-letter.html/.pdf,
+                         check.md (fact check), prep.md (interview rounds)
+  market/                weekly reviews; demand.md (skills asked for vs. met, CV bullet usage)
+  backlog.md             generated: scored listings not drafted yet, kept 21 days
   dashboard.md           generated KPIs, charts, what needs action
   Pipeline.base          Obsidian Kanban/table views (optional)
 ```
@@ -54,9 +60,11 @@ The tracker is the frontmatter of each `applications/*/job.md` (`status: drafted
 
 For the free-text questions on an application form, run `/jobs answers <company>` with the questions pasted or as a screenshot: it drafts answers from your evidence within each field's character limit, shows the character counts, and saves them to that application's `fit.md` so later answers stay consistent.
 
+After a screen is booked, `/jobs prep <company>` adds a round to `prep.md`: likely questions mapped to your stories, the gaps they'll probe, questions to ask, a dated company brief and logistics (the daily run does this two days ahead). `/jobs offer <company>` records an offer, compares it with your floor, target and other offers, and drafts accept / negotiate / ask-for-time replies. `/jobs gaps` walks you through the skills listings keep asking for: each one becomes a profile fact in your words, a "not claimed" line, or something to learn.
+
 ## Sources
 
-RemoteOK, Himalayas, We Work Remotely, Remotive, Working Nomads, Jobicy, Hacker News "Who is hiring", Habr Career (Russian-speaking market), headhunter.ge and the other hh.ru-family sites (one country's on-site and remote listings; read from the state the pages embed, because the anonymous hh API answers 403), getmatch.ru (any filtered search, e.g. relocation abroad), and the public Greenhouse / Ashby / Lever / Workable job feeds of any companies you list. All of them start on in `sources.toml`; set one to `false` or `[]` to turn it off. LinkedIn isn't included: its terms forbid scraping. To add a source, write a `src_*` function in `jobhunt.py`, with a test.
+RemoteOK, Himalayas, We Work Remotely, Remotive, Working Nomads, Jobicy, Hacker News "Who is hiring", Habr Career (Russian-speaking market), headhunter.ge and the other hh.ru-family sites (one country's on-site and remote listings; read from the state the pages embed, because the anonymous hh API answers 403), getmatch.ru (any filtered search, e.g. relocation abroad), Y Combinator companies' job posts (Hacker News jobs API), Adzuna (one country's job search; needs a free API key kept in the macOS Keychain, see SETUP.md), and the public Greenhouse / Ashby / Lever / Workable job feeds of any companies you list. All of them except Adzuna start on in `sources.toml`; set one to `false` or `[]` to turn it off. The same job found on two sources is shown once: matching ignores legal forms ("GmbH", "Inc."), gender tags ("(m/w/d)") and tracking parameters in the apply link, but keeps different cities and levels apart. LinkedIn isn't included: its terms forbid scraping. To add a source, write a `src_*` function in `jobhunt.py`, with a test.
 
 Respect each source's terms: RemoteOK and Remotive ask for attribution if you republish listings (this tool doesn't), and Remotive allows at most 4 fetches a day.
 

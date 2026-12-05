@@ -86,6 +86,17 @@ Open the folder it prints and read `fit.md`, `cv.html` and `cover-letter.html`. 
 python3 ~/.claude/skills/jobs/jobhunt.py render
 ```
 
+### Adzuna (optional)
+
+Adzuna covers one country's job market (e.g. the Netherlands) through a free API. Register at [developer.adzuna.com](https://developer.adzuna.com), then store the app id and key in the macOS Keychain (each command asks for the value, so it never lands in your shell history):
+
+```sh
+security add-generic-password -s jobhunt -a adzuna_app_id -w
+security add-generic-password -s jobhunt -a adzuna_app_key -w
+```
+
+Set `adzuna_country` and `adzuna_queries` in `sources.toml`. The keys are read at fetch time and redacted from every error message; `JOBHUNT_ADZUNA_APP_ID` / `JOBHUNT_ADZUNA_APP_KEY` override them (other OSes, tests).
+
 ## 6. Schedule the daily run
 
 ```sh
@@ -95,14 +106,16 @@ python3 ~/.claude/skills/jobs/jobhunt.py render
 - The first run starts immediately. macOS asks whether **JobHunt** may access your Documents (or Desktop, iCloud) folder: click **Allow**. If you never see the prompt and the log says "Operation not permitted", go to System Settings → Privacy & Security → Files and Folders (or Full Disk Access) and enable JobHunt.
 - A run takes 15–40 minutes. When it's done you get a notification: "Job hunt: N new · D drafted · F follow-ups".
 - If the Mac is asleep at the scheduled time, the run starts when it wakes. It runs at most once a day.
+- The headless run may use Bash only for `python3 ~/.claude/skills/jobs/jobhunt.py …` (scoring, fact check, demand); any other command is denied. Afterwards the wrapper recomputes the backlog and re-checks today's drafts; the notification adds "· N claims to check" when the fact check flagged something.
 
 ## Daily routine
 
 1. Open `daily/<today>.md` from the notification.
-2. For each draft: skim `fit.md`, check `cv.pdf` / `cover-letter.pdf`, and apply using the "How to apply" section (form questions: `/jobs answers <company>` with the questions or a screenshot). Then add "applied to Acme" to `inbox.md`, tell `/jobs` "sent Acme", set `status: sent` in its `job.md`, or drag the card in Obsidian.
+2. For each draft: skim `fit.md` (and `check.md`, if the notification says claims need checking), check `cv.pdf` / `cover-letter.pdf`, and apply using the "How to apply" section (form questions: `/jobs answers <company>` with the questions or a screenshot). Then add "applied to Acme" to `inbox.md`, tell `/jobs` "sent Acme", set `status: sent` in its `job.md`, or drag the card in Obsidian.
 3. Send the follow-ups drafted in the digest. When anyone replies, add a line to `inbox.md` ("rejected by Acme", "Acme call Thu 15:00") or update the status yourself (`screen`, `interview`, `rejected`, …). The next daily run applies the inbox and lists what it changed in the digest.
 4. On Mondays, read `market/<week>.md` and tell `/jobs` which proposals to apply.
-5. `/jobs status` gives you a summary at any time. `dashboard.md` has the charts.
+5. `/jobs status` gives you a summary at any time. `dashboard.md` has the charts; `backlog.md` lists good listings not drafted yet ("dismiss Acme backend" in `inbox.md` drops one).
+6. When a screen is booked, read the round the daily run added to that application's `prep.md`, or run `/jobs prep <company>`. An offer: `/jobs offer <company>`.
 
 ## Operate
 
