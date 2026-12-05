@@ -88,7 +88,7 @@ python3 ~/.claude/skills/jobs/jobhunt.py render
 
 ### Adzuna (optional)
 
-Adzuna covers one country's job market (e.g. the Netherlands) through a free API. Register at [developer.adzuna.com](https://developer.adzuna.com), then store the app id and key in the macOS Keychain (each command asks for the value, so it never lands in your shell history):
+Adzuna covers one country's job market (e.g. the Netherlands) through an API. The free key is for evaluation only: 25 calls a month and 5 a minute (account page, 2026-12-05), and each query costs 1–2 calls per run, so a daily run needs a paid plan (£8/month "API Access" at that date; check its limits in your account). Register at [developer.adzuna.com](https://developer.adzuna.com), then store the app id and key in the macOS Keychain (each command asks for the value, so it never lands in your shell history):
 
 ```sh
 security add-generic-password -s jobhunt -a adzuna_app_id -w

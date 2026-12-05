@@ -53,7 +53,8 @@ headhunter_roles = [96, 160]        # empty = off
 getmatch_queries = ["l=relocate"]
 yc = true                      # Y Combinator companies' job posts (Hacker News jobs API)
 # Adzuna job search API, one country (at au be br ca ch de es fr gb in it mx nl nz pl sg us za), 2 pages per query.
-# Needs a free key in the macOS Keychain (SETUP.md → Adzuna); off until you add queries, e.g. ["backend", "devops"].
+# Needs a key in the macOS Keychain (SETUP.md → Adzuna); off until you add queries, e.g. ["backend", "devops"].
+# Each query costs 1–2 API calls per run: the free key's 25 calls a month don't cover a daily run.
 adzuna_country = "nl"
 adzuna_queries = []
 
