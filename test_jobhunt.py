@@ -1129,6 +1129,48 @@ class TestDemand(unittest.TestCase):
         self.assertEqual(listings, 1)
         self.assertEqual([r["skill"] for r in rows], ["Go"])
 
+    def test_match_bullet(self):
+        master = ["cra.md code-quality ratchet [E]; story S2", "igaming-cto.md auth [E]"]
+        words = [jh.src_words(v) for v in master]
+        self.assertEqual(jh.match_bullet("cra.md code-quality ratchet [E]; story S2", master, words), master[0])
+        self.assertEqual(jh.match_bullet("cra.md code-quality ratchet [E]; S2", master, words), master[0])
+        self.assertIsNone(jh.match_bullet("igaming-cto.md review-pipeline recovery [E]; story S7", master, words))
+
+    def test_bullet_usage_counts(self):
+        hunt, apps = self.root / "hunt", self.root / "hunt" / "applications"
+        hunt.mkdir()
+        master = hunt / "cv-master.html"
+        master.write_text('<p data-src="profile: alpha one"></p><p data-src="profile: beta two"></p>'
+                          '<p data-src="profile: gamma three"></p>', encoding="utf-8")
+        (app_note(apps, "2026-10-01-a", status="sent").parent / "cv.html").write_text(
+            '<li data-src="profile: alpha one"></li><li data-src="profile: beta two"></li>')
+        (app_note(apps, "2026-10-02-b", status="drafted").parent / "cv.html").write_text(
+            '<li data-src="profile: alpha one [E]"></li>')
+        (app_note(apps, "2026-10-03-c", status="drafted").parent / "cv.html").write_text(
+            '<li data-src="profile: alpha one"></li><li data-src="notes: something else entirely"></li>')
+        usage = jh.bullet_usage(apps, master)
+        bullets = {b["value"]: b for b in usage["bullets"]}
+        self.assertEqual((usage["cvs"], usage["sent_cvs"]), (3, 1))
+        self.assertEqual((bullets["profile: alpha one"]["used"], bullets["profile: alpha one"]["sent"]), (3, 1))
+        self.assertEqual((bullets["profile: beta two"]["used"], bullets["profile: beta two"]["sent"]), (1, 1))
+        self.assertEqual((bullets["profile: gamma three"]["used"], bullets["profile: gamma three"]["last"]),
+                         (0, ""))
+        self.assertEqual(usage["extra"], {"notes: something else entirely": 1})
+        self.assertFalse(any(b["stale"] for b in usage["bullets"]))
+
+    def test_stale_after_ten_unused(self):
+        hunt, apps = self.root / "hunt", self.root / "hunt" / "applications"
+        hunt.mkdir()
+        master = hunt / "cv-master.html"
+        master.write_text('<p data-src="bullet a"></p><p data-src="bullet b"></p>', encoding="utf-8")
+        for i in range(1, 12):
+            cv = app_note(apps, f"2026-10-{i:02d}-x{i}", status="drafted").parent / "cv.html"
+            srcs = ["bullet a"] + (["bullet b"] if i == 1 else [])
+            cv.write_text("".join(f'<li data-src="{s}"></li>' for s in srcs), encoding="utf-8")
+        bullets = {b["value"]: b for b in jh.bullet_usage(apps, master)["bullets"]}
+        self.assertTrue(bullets["bullet b"]["stale"])
+        self.assertFalse(bullets["bullet a"]["stale"])
+
     def test_sort_by_gap_weight(self):
         req = lambda skill, met: {"text": skill, "must": True, "met": met, "skill": skill, "evidence": ""}  # noqa: E731
         write_scored(self.state, "2026-11-01", [

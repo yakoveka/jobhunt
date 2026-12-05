@@ -1199,6 +1199,61 @@ def skill_demand(records: dict, today: dt.date, days: int) -> tuple[list[dict], 
     return rows, listings
 
 
+def data_srcs(markup: str) -> list[str]:
+    """Every data-src value in document order, unescaped and whitespace-collapsed."""
+    return [re.sub(r"\s+", " ", html.unescape(v)).strip() for v in re.findall(r'data-src="([^"]*)"', markup)]
+
+
+BULLET_MATCH = 0.5
+
+
+def src_words(s: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", s.lower()))
+
+
+def match_bullet(value: str, master_values: list[str], master_words: list[set[str]]) -> str | None:
+    """The master bullet a tailored data-src comes from: itself when equal, else the closest by word overlap
+    (tailored CVs cite the profile in their own words), or None; ties go to the first in master order."""
+    if value in master_values:
+        return value
+    words = src_words(value)
+    best, best_score = None, 0.0
+    for master_value, master_set in zip(master_values, master_words):
+        union = words | master_set
+        score = len(words & master_set) / len(union) if union else 0.0
+        if score > best_score:
+            best, best_score = master_value, score
+    return best if best_score >= BULLET_MATCH else None
+
+
+def bullet_usage(apps: Path, master: Path) -> dict:
+    """How often each cv-master.html bullet appears in tailored CVs: used, in sent ones, last used and stale
+    (none of the newest 10 uses it); plus tailored values that match no master bullet."""
+    master_values = list(dict.fromkeys(data_srcs(master.read_text(encoding="utf-8"))))
+    master_words = [src_words(v) for v in master_values]
+    cvs = sorted(apps.glob("*/cv.html"))
+    used: dict[str, list[str]] = {v: [] for v in master_values}
+    extra: dict[str, int] = {}
+    sent_dirs: set[str] = set()
+    for cv in cvs:
+        note = cv.parent / "job.md"
+        if note.exists() and read_frontmatter(note).get("status") in SENT_PLUS:
+            sent_dirs.add(cv.parent.name)
+        seen: set[str] = set()
+        for value in data_srcs(cv.read_text(encoding="utf-8")):
+            match = match_bullet(value, master_values, master_words)
+            if match is None:
+                extra[value] = extra.get(value, 0) + 1
+            elif match not in seen:
+                seen.add(match)
+                used[match].append(cv.parent.name)
+    newest = {cv.parent.name for cv in cvs[-10:]}
+    bullets = [{"value": value, "used": len(dirs), "sent": sum(1 for d in dirs if d in sent_dirs),
+                "last": max((d[:10] for d in dirs), default=""),
+                "stale": len(cvs) >= 10 and not (set(dirs) & newest)} for value, dirs in used.items()]
+    return {"cvs": len(cvs), "sent_cvs": len(sent_dirs), "bullets": bullets, "extra": extra}
+
+
 # ---------- dashboard ----------
 # Source of truth: frontmatter of applications/*/job.md (status, applied, reached, next_action_date…).
 # Pipeline.base gives the live views; this writes the infographic panels Bases can't draw.
