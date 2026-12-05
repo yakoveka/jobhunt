@@ -394,6 +394,61 @@ def src_habr(cfg, get: Get) -> list[Job]:
     return out
 
 
+ADZUNA_PAGES = 2
+ADZUNA_PER_PAGE = 50
+ADZUNA_COUNTRIES = {
+    "at": ("Austria", "EUR"), "au": ("Australia", "AUD"), "be": ("Belgium", "EUR"), "br": ("Brazil", "BRL"),
+    "ca": ("Canada", "CAD"), "ch": ("Switzerland", "CHF"), "de": ("Germany", "EUR"), "es": ("Spain", "EUR"),
+    "fr": ("France", "EUR"), "gb": ("United Kingdom", "GBP"), "in": ("India", "INR"), "it": ("Italy", "EUR"),
+    "mx": ("Mexico", "MXN"), "nl": ("Netherlands", "EUR"), "nz": ("New Zealand", "NZD"), "pl": ("Poland", "PLN"),
+    "sg": ("Singapore", "SGD"), "us": ("United States", "USD"), "za": ("South Africa", "ZAR"),
+}
+
+
+def _adzuna_job(r: dict, country_name: str, currency: str) -> Job:
+    loc = ((r.get("location") or {}).get("display_name") or "").strip()
+    if loc and not loc.endswith(country_name):
+        loc = f"{loc}, {country_name}"
+    predicted = r.get("salary_is_predicted") in ("1", 1)
+    lo, hi = r.get("salary_min"), r.get("salary_max")
+    salary = ""
+    if lo or hi:
+        salary = salary_text(int(lo) if lo else None, int(hi) if hi else None, currency)
+        salary += " /year (estimate)" if predicted else " /year"
+    lo_usd, hi_usd = (None, None) if predicted else usd_range(lo, hi, currency)
+    return mk("adzuna", "adzuna", r["id"], title=text(r.get("title")),
+              company=(r.get("company") or {}).get("display_name", ""), location=loc or country_name,
+              url=r["redirect_url"], posted=iso_date(r.get("created")), salary=salary,
+              salary_min_usd=lo_usd, salary_max_usd=hi_usd,
+              tags=[t for t in (r.get("contract_type"), r.get("contract_time"),
+                                (r.get("category") or {}).get("label")) if t],
+              description=text(r.get("description")), snippet=True)
+
+
+def src_adzuna(cfg, get: Get) -> list[Job]:
+    """Adzuna country search API. The app id/key come from the keychain via `secret` and are redacted from errors."""
+    country = cfg["boards"].get("adzuna_country", "nl")
+    if country not in ADZUNA_COUNTRIES:
+        raise ValueError(f"adzuna_country {country!r} not supported")
+    country_name, currency = ADZUNA_COUNTRIES[country]
+    app_id, app_key = secret("adzuna_app_id"), secret("adzuna_app_key")
+    if not app_id or not app_key:
+        raise RuntimeError("no Adzuna key: see SETUP.md (Adzuna)")
+    out: dict[str, Job] = {}
+    for q in cfg["boards"].get("adzuna_queries", []):
+        for page in range(1, ADZUNA_PAGES + 1):
+            params = {"app_id": app_id, "app_key": app_key, "what": q, "results_per_page": ADZUNA_PER_PAGE,
+                      "sort_by": "date", "content-type": "application/json"}
+            url = f"https://api.adzuna.com/v1/api/jobs/{country}/search/{page}?" + urllib.parse.urlencode(params)
+            rows = get_json(get, url).get("results", [])
+            for r in rows:
+                j = _adzuna_job(r, country_name, currency)
+                out.setdefault(j["id"], j)
+            if len(rows) < ADZUNA_PER_PAGE:
+                break
+    return list(out.values())
+
+
 HH_STATE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
 HH_PER_PAGE = 100
 HH_MAX_PAGES = 5
@@ -559,6 +614,7 @@ SOURCES: dict[str, Callable] = {
     "remoteok": src_remoteok, "himalayas": src_himalayas, "wwr": src_wwr, "remotive": src_remotive,
     "workingnomads": src_workingnomads, "jobicy": src_jobicy, "hn": src_hn, "habr": src_habr,
     "headhunter": src_headhunter, "getmatch": src_getmatch, "greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever, "workable": src_workable,
+    "adzuna": src_adzuna,
 }
 # Which config key switches each source on (a truthy bool or a non-empty list).
 SOURCE_KEYS = {
@@ -568,7 +624,7 @@ SOURCE_KEYS = {
     "hn": ("boards", "hn"), "habr": ("boards", "habr_queries"), "headhunter": ("boards", "headhunter_roles"),
     "getmatch": ("boards", "getmatch_queries"),
     "greenhouse": ("ats", "greenhouse"), "ashby": ("ats", "ashby"), "lever": ("ats", "lever"),
-    "workable": ("ats", "workable"),
+    "workable": ("ats", "workable"), "adzuna": ("boards", "adzuna_queries"),
 }
 
 

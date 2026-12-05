@@ -1242,5 +1242,56 @@ class TestSecrets(unittest.TestCase):
             self.assertNotIn("KEY456", runs)
 
 
+class TestAdzuna(unittest.TestCase):
+    def cfg(self, **boards):
+        return {**CFG, "boards": {**CFG["boards"], "adzuna_queries": ["php"], "adzuna_country": "nl", **boards}}
+
+    def test_maps_results_and_pages(self):
+        def row(i, **kw):
+            r = {"id": f"a{i}", "title": f"Backend {i}", "company": {"display_name": "Acme"},
+                 "location": {"display_name": "Amsterdam, Noord-Holland"}, "redirect_url": f"https://adzuna.nl/{i}",
+                 "created": "2026-10-30T10:00:00Z", "description": "<p>We use PHP.</p>"}
+            r.update(kw)
+            return r
+        first = row(1, title="Senior <strong>PHP</strong> Developer", salary_min=60000, salary_max=72000,
+                    salary_is_predicted="1", contract_type="permanent", contract_time="full_time",
+                    category={"label": "IT Jobs"})
+        page1 = {"results": [first] + [row(i) for i in range(2, 51)]}
+        page2 = {"results": [row(51), row(52)]}
+        get = FakeGet({"/search/1?": page1, "/search/2?": page2})
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "fakeid",
+                                                   "JOBHUNT_ADZUNA_APP_KEY": "fakekey"}):
+            jobs = jh.src_adzuna(self.cfg(), get)
+        self.assertEqual(len(jobs), 52)
+        j = jobs[0]
+        self.assertEqual(j["id"], "adzuna:a1")
+        self.assertEqual(j["title"], "Senior PHP Developer")
+        self.assertEqual(j["location"], "Amsterdam, Noord-Holland, Netherlands")
+        self.assertTrue(j["salary"].endswith("(estimate)"))
+        self.assertIsNone(j["salary_min_usd"], "an estimate must not be compared against the USD floor")
+        self.assertIs(j["snippet"], True)
+        self.assertIn("what=php", get.calls[0])
+        self.assertIn("results_per_page=50", get.calls[0])
+        self.assertIn("sort_by=date", get.calls[0])
+
+    def test_stops_after_short_page_and_dedupes_ids(self):
+        rows = [{"id": str(i), "title": "Backend Engineer", "redirect_url": f"https://adzuna.nl/{i}"}
+                for i in (1, 2, 3)]
+        get = FakeGet({"/search/1?": {"results": rows}})
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "fakeid",
+                                                   "JOBHUNT_ADZUNA_APP_KEY": "fakekey"}):
+            jobs = jh.src_adzuna(self.cfg(adzuna_queries=["php", "node"]), get)
+        self.assertEqual([j["id"] for j in jobs], ["adzuna:1", "adzuna:2", "adzuna:3"])
+        self.assertEqual(len(get.calls), 2, "a short first page ends each query")
+
+    def test_missing_key_raises_without_requests(self):
+        get = FakeGet({})
+        with unittest.mock.patch.object(jh, "secret", return_value=None):
+            with self.assertRaises(RuntimeError) as cm:
+                jh.src_adzuna(self.cfg(), get)
+        self.assertIn("SETUP.md", str(cm.exception))
+        self.assertEqual(get.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
