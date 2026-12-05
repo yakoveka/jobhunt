@@ -20,7 +20,7 @@
       already applied to. Exits 1 when today's answers have invalid lines.
   jobhunt.py check [DIR …] [--apps D] [--date YYYY-MM-DD]
       Fact-check drafted cv.html / cover-letter.html (default: today's application folders) against the profile
-      and cv-master.html: unbacked numbers, names, credentials, CV bullets without valid data-src. Writes
+      and cv-master.html: unbacked numbers, names, credentials, CV bullets without data-src. Writes
       <app>/check.md; prints "CHECK <n> to check in <m> folders"; exits 1 when anything is flagged.
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
@@ -1018,18 +1018,15 @@ def backed_name(token: str, backing: str) -> bool:
     return re.search(rf"(?<![\w]){re.escape(token)}(?![\w])", backing, re.I) is not None
 
 
-def load_backing(hunt: Path, profile: list[str]) -> tuple[str, set[str]]:
-    """The profile files and the master CV as plain text, plus every data-src value in cv-master.html."""
+def load_backing(hunt: Path, profile: list[str]) -> str:
+    """The profile files and the master CV as plain text: everything a draft's claims may rest on."""
     backing = "\n".join(Path(f).read_text(encoding="utf-8")
                         for pattern in profile
                         for f in sorted(glob.glob(os.path.normpath(str(hunt / pattern)))))
     master = hunt / "cv-master.html"
     if not master.exists():
-        return backing, set()
-    markup = master.read_text(encoding="utf-8")
-    srcs = {re.sub(r"\s+", " ", html.unescape(s)).strip()
-            for s in re.findall(r'data-src="([^"]*)"', markup)}
-    return "\n".join((backing, text(markup, limit=None))), srcs
+        return backing
+    return "\n".join((backing, text(master.read_text(encoding="utf-8"), limit=None)))
 
 
 class _Provenance(HTMLParser):
@@ -1086,7 +1083,7 @@ def body(markup: str) -> str:
     return text(markup.split("</header>", 1)[-1], limit=None)
 
 
-def check_app(app: Path, backing: str, master_srcs: set[str]) -> list[tuple[str, str, str, str]]:
+def check_app(app: Path, backing: str) -> list[tuple[str, str, str, str]]:
     """Everything in a draft that the profile and cv-master.html don't back: (file, kind, token, sentence)."""
     seen: set[tuple[str, str, str]] = set()
     out: list[tuple[str, str, str, str]] = []
@@ -1118,11 +1115,10 @@ def check_app(app: Path, backing: str, master_srcs: set[str]) -> list[tuple[str,
                 if not CREDENTIAL.search(backing) or any(not backed_name(t, name_backing) for t in suspect):
                     add(fname, "credential", cred.group(0), sentence)
         if fname == "cv.html":
+            # Only a missing data-src is flagged: tailored CVs cite profile sections in their own words.
             for src, snippet in provenance(markup):
                 if src is None:
                     add(fname, "no data-src", snippet)
-                elif re.sub(r"\s+", " ", src).strip() not in master_srcs:
-                    add(fname, "unknown data-src", re.sub(r"\s+", " ", src).strip(), snippet)
     return out
 
 
@@ -1148,12 +1144,12 @@ tags: [job-hunt]
 
 def check(apps: list[Path], hunt: Path, profile: list[str], today: dt.date) -> dict[str, int]:
     """Write check.md for each drafted application; {folder name: findings}. Folders without drafts are skipped."""
-    backing, master_srcs = load_backing(hunt, profile)
+    backing = load_backing(hunt, profile)
     out = {}
     for app in apps:
         if not ((app / "cv.html").exists() or (app / "cover-letter.html").exists()):
             continue
-        findings = check_app(app, backing, master_srcs)
+        findings = check_app(app, backing)
         (app / "check.md").write_text(render_check(app.name, findings, today), encoding="utf-8")
         out[app.name] = len(findings)
     return out

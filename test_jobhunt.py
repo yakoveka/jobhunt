@@ -1028,8 +1028,7 @@ class TestCheck(unittest.TestCase):
         return path
 
     def findings(self):
-        backing, master_srcs = jh.load_backing(self.hunt, ["../vault/me.md"])
-        return jh.check_app(self.app, backing, master_srcs)
+        return jh.check_app(self.app, jh.load_backing(self.hunt, ["../vault/me.md"]))
 
     def test_invented_percent_flagged_and_reformatted_number_passes(self):
         self.cv('<ul><li data-src="profile: Acme [E]">Cut costs by 40% across 4,000 commits at Acme.</li></ul>')
@@ -1051,11 +1050,10 @@ class TestCheck(unittest.TestCase):
         self.assertIn(("name", "Kubernetes"), {(k, t) for _, k, t, _ in findings})
         self.assertIn("credential", {k for _, k, _, _ in findings})
 
-    def test_provenance_missing_and_unknown(self):
-        self.cv('<ul><li>No source bullet.</li><li data-src="profile: made up">Made up claim.</li></ul>')
-        kinds = {(k, t) for _, k, t, _ in self.findings()}
-        self.assertIn(("no data-src", "No source bullet."), kinds)
-        self.assertIn(("unknown data-src", "profile: made up"), kinds)
+    def test_provenance_missing_flagged_free_text_source_passes(self):
+        # Tailored CVs cite profile sections in their own words, so only a missing data-src is flagged.
+        self.cv('<ul><li>No source bullet.</li><li data-src="profile: Acme, rewritten [E]">Built it at Acme.</li></ul>')
+        self.assertEqual([(k, t) for _, k, t, _ in self.findings()], [("no data-src", "No source bullet.")])
 
     def test_header_css_and_comments_ignored(self):
         self.cv("")
