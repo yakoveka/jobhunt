@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # Tests for jobhunt.py. Run: python3 -B -m unittest discover -s ~/.claude/skills/jobs
 import datetime as dt
+import contextlib
+import io
 import json
 import os
+import random
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -387,6 +391,306 @@ class TestFilter(unittest.TestCase):
         self.assertIsNone(self.reason(job(salary_max_usd=4000)), "small numbers look monthly: ambiguous, keep")
 
 
+class TestDedupe(unittest.TestCase):
+    def test_norm_company_drops_legal_forms(self):
+        for raw, want in [("Zalando SE", "zalando"), ("Acme GmbH & Co. KG", "acme"), ("ООО «Ромашка»", "ромашка"),
+                          ("Mozilla Corporation", "mozilla"), ("Atlas", "atlas"), ("Visma AS", "visma")]:
+            with self.subTest(raw=raw):
+                self.assertEqual(jh.norm_company(raw), want)
+
+    def test_norm_title_drops_gender_tags_keeps_level(self):
+        base = jh.norm_title("Senior Backend Engineer")
+        for tagged in ("Senior Backend Engineer (m/w/d)", "Senior Backend Engineer (f/m/x)",
+                       "Senior Backend Engineer (all genders)", "Senior Backend Engineer m/f/d"):
+            with self.subTest(tagged=tagged):
+                self.assertEqual(jh.norm_title(tagged), base)
+        self.assertNotEqual(jh.norm_title("Lead Backend Engineer"), base)
+
+    def test_norm_place(self):
+        self.assertEqual(jh.norm_place(job(kind="board", location="Germany, Netherlands")), "remote")
+        self.assertEqual(jh.norm_place(job(kind="ats", location="Berlin, Germany")), "berlin")
+        self.assertEqual(jh.norm_place(job(kind="ats", location="10115 Berlin")), "berlin")
+        self.assertEqual(jh.norm_place(job(kind="ats", location="Amsterdam (remote)")), "remote")
+        self.assertEqual(jh.norm_place(job(kind="hh", location="Тбилиси")), "тбилиси")
+
+    def test_apply_key(self):
+        self.assertEqual(jh.apply_key("https://www.acme.com/careers/123/?utm_source=x&gh_jid=5"),
+                         "acme.com/careers/123?gh_jid=5")
+        self.assertEqual(jh.apply_key("https://remoteok.com/remote-jobs/1"), "")
+        self.assertEqual(jh.apply_key("https://tbilisi.headhunter.ge/vacancy/1"), "")
+        self.assertEqual(jh.apply_key(""), "")
+
+    def test_run_merges_legal_forms_and_gender_tags_across_sources(self):
+        sources = {"a": lambda c, g: [job(id="a:1", company="Acme GmbH",
+                                          title="Senior Backend Engineer (m/w/d)", url="https://e.x/a1")],
+                   "b": lambda c, g: [job(id="b:1", source="b", company="Acme", url="https://e.x/b1")]}
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
+        self.assertEqual(summary["new"], 1)
+
+    def test_run_keeps_other_cities_levels_and_companyless_rows(self):
+        reloc = "We use PHP. Relocation offered."
+        sources = {"g": lambda c, g: [
+            job(id="g:1", kind="ats", location="Berlin", url="https://e.x/g1", description=reloc),
+            job(id="g:2", kind="ats", location="Paris", url="https://e.x/g2", description=reloc)],
+            "x": lambda c, g: [
+                job(id="x:2", title="Lead Backend Engineer", url="https://e.x/2"),
+                job(id="x:3", url="https://e.x/3")],
+            "w": lambda c, g: [
+                job(id="w:1", company="", url="https://e.x/w1"),
+                job(id="w:2", company="", url="https://e.x/w2")]}
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
+        self.assertEqual(summary["new"], 6)
+
+    def test_run_merges_same_employer_link(self):
+        sources = {"greenhouse": lambda c, g: [
+            job(id="greenhouse:acme:1", kind="ats", url="https://acme.com/jobs/1?gh_src=li", location="Remote")],
+            "lever": lambda c, g: [
+            job(id="lever:acme:9", kind="ats", company="Acme Inc", title="Backend Engineer, Platform",
+                url="https://acme.com/jobs/1", location="Remote")]}
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
+        self.assertEqual(summary["new"], 1)
+
+
+def answer(**kw):
+    base = {
+        "id": "himalayas:abc", "company": "Acme", "title": "Senior Backend Engineer",
+        "url": "https://himalayas.app/companies/acme/jobs/abc", "source": "himalayas", "posted": "2026-10-30",
+        "requirements": [{"text": "5+ years Node.js", "must": True, "met": "yes", "skill": "Node.js",
+                          "evidence": "cv: EPAM bullet 2"}],
+        "role": 3, "seniority": "fits", "location": "fits", "pay": "above-target",
+        "adjustments": [], "hard_no": None, "thin": False, "why": "one line", "red_flags": [],
+    }
+    base.update(kw)
+    return base
+
+
+class TestScore(unittest.TestCase):
+    def test_perfect_answer_is_100_and_ready(self):
+        s = jh.score_answer(answer())
+        self.assertEqual((s["score"], s["bucket"]), (100, "ready"))
+        self.assertEqual(s["coverage"], "1/1 must · 1/1 all")
+        self.assertEqual(s["cap_reason"], "")
+
+    def test_no_requirements_rescales_other_factors(self):
+        s = jh.score_answer(answer(requirements=[], pay="unknown"))
+        self.assertEqual(s["score"], round(100 * (20 + 15 + 10 + 5) / 55))
+        self.assertEqual(s["score"], 91)
+        self.assertEqual(s["share"], -1.0)
+
+    def test_one_missed_must_caps_69_and_is_stretch(self):
+        reqs = [{"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""},
+                {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        s = jh.score_answer(answer(requirements=reqs))
+        self.assertEqual((s["score"], s["bucket"]), (69, "stretch"))
+        self.assertTrue(s["cap_reason"].startswith("must-have not met: "))
+        self.assertEqual(s["missing_must"], 1)
+
+    def test_two_missed_musts_cap_49(self):
+        reqs = [{"text": "Node", "must": True, "met": "no", "skill": "Node", "evidence": ""},
+                {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        self.assertEqual(jh.score_answer(answer(requirements=reqs))["score"], 49)
+
+    def test_adjustments_clamped_and_never_lift_past_a_cap(self):
+        adj = [{"rule": f"r{i}", "points": 10} for i in range(4)]
+        self.assertEqual(jh.score_answer(answer(adjustments=adj))["score"], 100)
+        missed = [{"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""},
+                  {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        self.assertEqual(jh.score_answer(answer(requirements=missed, adjustments=adj))["score"], 69)
+
+    def test_location_stretch_strong_listing_is_ask_first(self):
+        s = jh.score_answer(answer(location="stretch"))
+        self.assertEqual((s["bucket"], s["score"]), ("ask_first", 69))
+
+    def test_location_stretch_weak_listing_is_not_ask_first(self):
+        s = jh.score_answer(answer(role=0, pay="borderline", location="stretch"))
+        self.assertEqual((s["score"], s["bucket"]), (65, "worth_a_look"))
+
+    def test_hard_no_scores_zero_and_is_skipped(self):
+        s = jh.score_answer(answer(hard_no="no sponsorship"))
+        self.assertEqual((s["score"], s["bucket"]), (0, "skipped"))
+
+    def test_thin_listing_caps_60(self):
+        self.assertEqual(jh.score_answer(answer(thin=True))["score"], 60)
+
+    def test_loose_role_and_lower_level_cap_69(self):
+        for kw, reason in (({"role": 1}, "role loosely related"), ({"seniority": "below"}, "seniority below")):
+            s = jh.score_answer(answer(**kw))
+            self.assertEqual((s["score"], s["bucket"], s["cap_reason"]), (69, "worth_a_look", reason))
+
+    def test_lines_name_each_factor_and_the_cap(self):
+        lines = jh.score_answer(answer())["lines"]
+        for line, name in zip(lines, ("Requirements ", "Role ", "Location ", "Seniority ", "Pay ")):
+            self.assertTrue(line.startswith(name), line)
+        reqs = [{"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""},
+                {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        self.assertTrue(jh.score_answer(answer(requirements=reqs))["lines"][-1].startswith("Capped at 69:"))
+
+    def test_validate_names_fields(self):
+        problems = jh.validate_answer(answer(role=4, location="maybe",
+                                             adjustments=[{"rule": "x", "points": 12}]))
+        self.assertIn("role: must be an int 0-3", problems)
+        self.assertIn("location: must be one of fits|stretch|cannot", problems)
+        self.assertTrue(any(p.startswith("adjustments[0].points") for p in problems))
+        no_why = answer()
+        del no_why["why"]
+        self.assertIn("why: missing", jh.validate_answer(no_why))
+        self.assertEqual(jh.validate_answer({"id": "a", "dismissed": "2026-11-02"}), [])
+        self.assertTrue(jh.validate_answer({"id": "a", "dismissed": "soon"}))
+        self.assertEqual(jh.validate_answer(answer()), [])
+        bad_met = [{"text": "Go", "must": True, "met": "maybe", "skill": "Go", "evidence": ""}]
+        self.assertTrue(any(p.startswith("requirements[0].met")
+                            for p in jh.validate_answer(answer(requirements=bad_met))))
+
+    def test_property_invariants(self):
+        rng = random.Random(7)
+        for _ in range(2000):
+            reqs = [{"text": f"r{i}", "must": rng.random() < 0.5, "met": rng.choice(list(jh.MET)),
+                     "skill": "", "evidence": ""} for i in range(rng.randint(0, 6))]
+            a = answer(requirements=reqs, role=rng.randint(0, 3), seniority=rng.choice(list(jh.SENIORITY)),
+                       location=rng.choice(list(jh.LOCATION)), pay=rng.choice(list(jh.PAY)),
+                       thin=rng.random() < 0.2,
+                       adjustments=[{"rule": f"a{i}", "points": rng.randint(-10, 10)}
+                                    for i in range(rng.randint(0, 3))])
+            score = jh.score_answer(a)["score"]
+            self.assertTrue(0 <= score <= 100, a)
+            if any(r["must"] and r["met"] == "no" for r in reqs):
+                self.assertLessEqual(score, 69, a)
+            better = []
+            for i, r in enumerate(reqs):
+                if r["met"] == "partial":
+                    better.append({**a, "requirements": reqs[:i] + [{**r, "met": "yes"}] + reqs[i + 1:]})
+                elif r["met"] == "no":
+                    better.append({**a, "requirements": reqs[:i] + [{**r, "met": "partial"}] + reqs[i + 1:]})
+            if a["role"] < 3:
+                better.append({**a, "role": a["role"] + 1})
+            ladder = ["cannot", "stretch", "fits"]
+            if a["location"] in ladder[:-1]:
+                better.append({**a, "location": ladder[ladder.index(a["location"]) + 1]})
+            for steps in (["far-below", "below", "fits"], ["far-above", "above", "fits"]):
+                if a["seniority"] in steps[:-1]:
+                    better.append({**a, "seniority": steps[steps.index(a["seniority"]) + 1]})
+            pay_steps = ["below-floor", "borderline", "unknown", "between", "above-target"]
+            if a["pay"] in pay_steps[:-1]:
+                better.append({**a, "pay": pay_steps[pay_steps.index(a["pay"]) + 1]})
+            if a["thin"]:
+                better.append({**a, "thin": False})
+            for b in better:
+                self.assertGreaterEqual(jh.score_answer(b)["score"], score, b)
+
+
+def write_scored(state: Path, day: str, lines: list) -> None:
+    d = state / "scored"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{day}.jsonl").write_text(
+        "\n".join(x if isinstance(x, str) else json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+
+class TestBacklog(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.apps = self.root / "apps"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_latest_answer_wins_first_seen_kept(self):
+        write_scored(self.state, "2026-10-28", [answer(id="a", role=0)])
+        write_scored(self.state, "2026-11-01", [answer(id="a", role=3)])
+        records, problems = jh.load_scored(self.state)
+        self.assertEqual(problems, [])
+        self.assertEqual(list(records), ["a"])
+        self.assertEqual(records["a"]["first"], dt.date(2026, 10, 28))
+        self.assertEqual(records["a"]["answer"]["role"], 3)
+        self.assertEqual(jh.load_scored(self.root / "missing"), ({}, []))
+
+    def test_invalid_lines_reported_with_file_and_line(self):
+        write_scored(self.state, "2026-11-01", [answer(id="a"), "not json", {"id": "b"}])
+        records, problems = jh.load_scored(self.state)
+        self.assertIn("scored/2026-11-01.jsonl:2: line: not valid JSON", problems)
+        self.assertTrue(any(p.startswith("scored/2026-11-01.jsonl:3: company: missing") for p in problems))
+        self.assertIn("a", records)
+
+    def test_backlog_drops_dismissed_drafted_expired_and_recent_company(self):
+        write_scored(self.state, "2026-10-20", [answer(id="keep", company="Acme Corp", url="https://e.x/keep"),
+                                                answer(id="dis", url="https://e.x/dis"),
+                                                answer(id="dr", url="https://e.x/dr")])
+        write_scored(self.state, "2026-10-02", [answer(id="old", url="https://e.x/old")])
+        write_scored(self.state, "2026-10-25", [answer(id="rc", company="Globex GmbH", url="https://e.x/rc"),
+                                                answer(id="low", role=0, pay="below-floor", url="https://e.x/low")])
+        write_scored(self.state, "2026-11-01", [{"id": "dis", "dismissed": "2026-11-01"}])
+        app_note(self.apps, "2026-10-15-globex-x", company="Globex")
+        app_note(self.apps, "2026-10-30-dr", company="Initech", job_id="dr")
+        records, _ = jh.load_scored(self.state)
+        rows, counts = jh.backlog(records, self.apps, TODAY)
+        self.assertEqual([r["id"] for r in rows], ["keep"])
+        self.assertEqual(counts, {"dismissed": 1, "drafted": 1, "expired": 1, "already applied": 1, "low": 1})
+
+    def test_backlog_rank_order(self):
+        must = {"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""}
+        missed = {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}
+        write_scored(self.state, "2026-11-01", [
+            answer(id="low", role=1, pay="borderline", url="https://e.x/low",
+                   requirements=[{**must, "met": "partial"}]),
+            answer(id="stretch", requirements=[must, missed], url="https://e.x/stretch"),
+            answer(id="ask", location="stretch", url="https://e.x/ask"),
+            answer(id="top", role=3, requirements=[must], url="https://e.x/top"),
+            answer(id="second", role=2, requirements=[must], url="https://e.x/second")])
+        records, _ = jh.load_scored(self.state)
+        rows, _ = jh.backlog(records, self.apps, TODAY)
+        self.assertEqual([r["id"] for r in rows], ["top", "second", "ask", "stretch", "low"])
+
+    def test_render_backlog_sections_and_links(self):
+        write_scored(self.state, "2026-11-01", [
+            answer(id="keep", company="Acme", url="https://acme.com/jobs/1", why="good match"),
+            answer(id="dr", url="https://e.x/dr")])
+        app_note(self.apps, "2026-10-31-dr", company="Initech", job_id="dr")
+        records, _ = jh.load_scored(self.state)
+        rows, counts = jh.backlog(records, self.apps, TODAY)
+        md = jh.render_backlog(rows, counts, TODAY)
+        self.assertIn("# Job backlog", md)
+        self.assertIn("## Ready to draft (≥ 70)", md)
+        self.assertNotIn("## Ask first", md)
+        self.assertIn("[Acme](https://acme.com/jobs/1)", md)
+        self.assertIn("Dropped: 1 drafted", md)
+
+    def test_score_cli_writes_backlog_and_fails_on_invalid_today(self):
+        hunt, cfg = self.root / "hunt", self.root / "config.toml"
+        jh.init(hunt, cfg, TODAY)
+        write_scored(self.state, "2026-11-01", [answer(id="a"), "not json"])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = jh.main(["--config", str(cfg), "score", "--state", str(self.state), "--date", "2026-11-01"])
+        self.assertEqual(rc, 1)
+        self.assertTrue((hunt / "backlog.md").exists())
+        self.assertEqual(out.getvalue().splitlines()[0],
+                         "bucket\tscore\tcoverage\tcap\tcompany\ttitle\tfirst_seen\tid")
+        write_scored(self.state, "2026-11-01", [answer(id="a")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(jh.main(["--config", str(cfg), "score", "--state", str(self.state),
+                                      "--date", "2026-11-01"]), 0)
+
+    def test_score_id_prints_breakdown_even_when_drafted(self):
+        hunt, cfg = self.root / "hunt", self.root / "config.toml"
+        jh.init(hunt, cfg, TODAY)
+        write_scored(self.state, "2026-11-01", [answer(id="a", location="stretch")])
+        app_note(hunt / "applications", "2026-11-01-a", company="Acme", job_id="a")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = jh.main(["--config", str(cfg), "score", "--state", str(self.state), "--date", "2026-11-01",
+                          "--id", "a"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 0)
+        self.assertTrue(lines[0].startswith("score 69 · ask_first · "), lines[0])
+        self.assertIn("Capped at 69: location near-miss: ask first", lines)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(jh.main(["--config", str(cfg), "score", "--state", str(self.state), "--id", "nope"]), 1)
+
+
 class TestRun(unittest.TestCase):
     def test_run_dedupes_across_sources_and_runs_and_writes_outputs(self):
         with tempfile.TemporaryDirectory() as d:
@@ -677,6 +981,424 @@ class TestConfig(unittest.TestCase):
         self.cfg.write_text(self.cfg.read_text().replace("per_week = 10", "per_week = 3"))
         jh.init(hunt, self.cfg, dt.date(2026, 11, 1), templates=tpl)
         self.assertEqual(jh.load_config(self.cfg)["goal"]["per_week"], 3)
+
+
+CHECK_MASTER = """<!doctype html>
+<html><head><style>p { margin: 12mm 18px; }</style></head><body>
+<header><h1>Alex Example</h1><p>+995 555 12 34 56</p></header>
+<section><p data-src="profile: identity">Senior engineer with 8 years.</p></section>
+<section><ul><li data-src="profile: Acme [E]">Acme engineer, 2019–2024.</li></ul></section>
+</body></html>"""
+
+
+class TestCheck(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.vault = self.root / "vault"
+        self.hunt = self.root / "hunt"
+        self.vault.mkdir()
+        self.hunt.mkdir()
+        (self.vault / "me.md").write_text(
+            "Senior engineer, 8 years. Cut p95 from 900 ms to 250 ms. 4000 commits. "
+            "PostgreSQL, Django, AWS. Acme, 2019–2024.", encoding="utf-8")
+        (self.hunt / "cv-master.html").write_text(CHECK_MASTER, encoding="utf-8")
+        self.app = self.hunt / "applications" / "2026-11-01-globex-backend"
+        self.app.mkdir(parents=True)
+        (self.app / "job.md").write_text("# Globex\n\nGlobex is hiring. 10+ years of Go.", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_numbers_compare_by_value(self):
+        self.assertEqual([v for _, v in jh.numbers("4,000 and 4 000 and 4.000 and 4k")], [4000.0] * 4)
+        self.assertEqual([v for _, v in jh.numbers("2.5m users, 30% faster, 10+ years, 3,5 часа")],
+                         [2500000.0, 30.0, 10.0, 3.5])
+        self.assertEqual([v for _, v in jh.numbers("p95 latency, S1, 900 ms")], [900.0])
+        self.assertEqual([v for _, v in jh.numbers("three engineers, one team")], [3.0])
+        self.assertEqual([v for _, v in jh.numbers("2019–2022")], [2019.0, 2022.0])
+
+    def test_names_skip_sentence_start_and_stopwords(self):
+        self.assertEqual(jh.names("Built APIs in Node.js and C# on AWS."), ["APIs", "Node.js", "C#", "AWS"])
+        self.assertEqual(jh.names("Dear Hiring Team at Globex"), ["Globex"])
+        self.assertEqual(jh.names("Certified Kubernetes Administrator", everywhere=True),
+                         ["Certified", "Kubernetes", "Administrator"])
+
+    def test_slash_compound_is_one_name_backed_by_its_parts(self):
+        self.assertEqual(jh.names("Shipped CI/CD with TypeScript/JavaScript."), ["CI/CD", "TypeScript/JavaScript"])
+        self.assertTrue(jh.backed_name("CI/CD", "CI and CD pipelines"))
+        self.assertTrue(jh.backed_name("CI/CD", "we use CI/CD"))
+        self.assertTrue(jh.backed_name("Sep/Oct", ""))
+        self.assertFalse(jh.backed_name("TypeScript/JavaScript", "TypeScript"))
+
+    def test_sentences(self):
+        self.assertEqual(jh.sentences("One. Two!\nThree"), ["One.", "Two!", "Three"])
+
+    def test_text_limit(self):
+        self.assertEqual(len(jh.text("x" * (jh.DESC_MAX + 10), limit=None)), jh.DESC_MAX + 10)
+        self.assertEqual(len(jh.text("x" * (jh.DESC_MAX + 10))), jh.DESC_MAX)
+
+    def cv(self, body: str, header: str = "<header><p>+995 555 12 34 56</p></header>") -> Path:
+        path = self.app / "cv.html"
+        path.write_text(
+            '<!doctype html><html><head><style>p { margin: 12mm 18px; }</style></head><body>'
+            + header
+            + '<section><p data-src="profile: identity">Senior engineer, 8 years.</p>'
+            + body
+            + '<!-- 99 variants --></section></body></html>', encoding="utf-8")
+        return path
+
+    def cover(self, body: str) -> Path:
+        path = self.app / "cover-letter.html"
+        path.write_text(
+            '<!doctype html><html><head><style>p { margin: 12mm 18px; }</style></head><body>'
+            '<header><p>+995 555 12 34 56</p></header><section><p>' + body + '</p></section>'
+            '</body></html>', encoding="utf-8")
+        return path
+
+    def findings(self):
+        return jh.check_app(self.app, jh.load_backing(self.hunt, ["../vault/me.md"]))
+
+    def test_invented_percent_flagged_and_reformatted_number_passes(self):
+        self.cv('<ul><li data-src="profile: Acme [E]">Cut costs by 40% across 4,000 commits at Acme.</li></ul>')
+        self.assertEqual([(k, t) for _, k, t, _ in self.findings()], [("number", "40%")])
+
+    def test_listing_number_flagged_in_cover_letter_but_listing_name_passes(self):
+        sentence = "I have 10+ years and would love to join Globex."
+        self.cover(sentence)
+        self.assertEqual([(k, t) for _, k, t, _ in self.findings()], [("number", "10+")])
+        self.cv(f"<p>{sentence}</p>")
+        kinds = {(k, t) for _, k, t, _ in self.findings()}
+        self.assertIn(("number", "10+"), kinds)
+        self.assertIn(("name", "Globex"), kinds)
+
+    def test_unbacked_name_and_credential(self):
+        self.cv('<ul><li data-src="profile: Acme [E]">Ran Kubernetes clusters.</li>'
+                '<li data-src="profile: Acme [E]">AWS Certified Solutions Architect.</li></ul>')
+        findings = self.findings()
+        self.assertIn(("name", "Kubernetes"), {(k, t) for _, k, t, _ in findings})
+        self.assertIn("credential", {k for _, k, _, _ in findings})
+
+    def test_credential_checks_only_names_next_to_it(self):
+        (self.vault / "me.md").write_text("AWS Certified Solutions Architect.", encoding="utf-8")
+        self.cv('<ul><li data-src="profile: certs [E]">Оценивал сервисы для переезда организации на новую '
+                'платформу; прошёл сертификацию AWS Solutions Architect.</li></ul>')
+        self.assertEqual(self.findings(), [])
+
+    def test_provenance_missing_flagged_free_text_source_passes(self):
+        # Tailored CVs cite profile sections in their own words, so only a missing data-src is flagged.
+        self.cv('<ul><li>No source bullet.</li><li data-src="profile: Acme, rewritten [E]">Built it at Acme.</li></ul>')
+        self.assertEqual([(k, t) for _, k, t, _ in self.findings()], [("no data-src", "No source bullet.")])
+
+    def test_header_css_and_comments_ignored(self):
+        self.cv("")
+        self.assertEqual(self.findings(), [])
+
+    def test_check_writes_check_md_and_skips_stub_folders(self):
+        self.cv("<p>Cut costs by 40% at Acme.</p>")
+        stub = self.hunt / "applications" / "2026-11-01-stub"
+        stub.mkdir()
+        (stub / "job.md").write_text("# Stub", encoding="utf-8")
+        self.assertEqual(jh.check([self.app, stub], self.hunt, ["../vault/me.md"], TODAY),
+                         {"2026-11-01-globex-backend": 1})
+        self.assertIn("| cv.html | number | 40% |", (self.app / "check.md").read_text(encoding="utf-8"))
+        self.cv("")
+        jh.check([self.app], self.hunt, ["../vault/me.md"], TODAY)
+        self.assertIn("Clean:", (self.app / "check.md").read_text(encoding="utf-8"))
+
+    def test_check_cli(self):
+        cfg = self.root / "config.toml"
+        cfg.write_text(f'hunt_dir = "{self.hunt}"\nprofile = ["../vault/me.md"]\n'
+                       "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+        self.cv("<p>Cut costs by 40% at Acme.</p>")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = jh.main(["--config", str(cfg), "check", "--date", "2026-11-01"])
+        self.assertEqual(rc, 1)
+        self.assertTrue(out.getvalue().splitlines()[-1].startswith("CHECK 1 to check in 1 folders"))
+        self.cv("")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(jh.main(["--config", str(cfg), "check", "--date", "2026-11-01"]), 0)
+        self.assertEqual(out.getvalue().splitlines()[-1], "CHECK 0 to check in 1 folders")
+
+
+class TestDemand(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_norm_skill(self):
+        for raw, want in [("Node.js", "nodejs"), ("node js", "nodejs"), ("C#", "c#"), ("C++", "c++"),
+                          ("Ci-CD", "cicd")]:
+            with self.subTest(raw=raw):
+                self.assertEqual(jh.norm_skill(raw), want)
+
+    def test_skill_counted_once_per_listing_with_best_met(self):
+        reqs = [{"text": "Python backend", "must": True, "met": "no", "skill": "Python", "evidence": ""},
+                {"text": "python scripting", "must": False, "met": "partial", "skill": "python", "evidence": ""}]
+        write_scored(self.state, "2026-11-01", [answer(requirements=reqs)])
+        records, _ = jh.load_scored(self.state)
+        rows, listings = jh.skill_demand(records, TODAY, 90)
+        self.assertEqual(listings, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["skill"].lower(), "python")
+        self.assertEqual((rows[0]["listings"], rows[0]["must"], rows[0]["met"], rows[0]["partial"],
+                          rows[0]["missing"]), (1, 1, 0, 1, 0))
+
+    def test_window_hard_no_and_latest_answer(self):
+        write_scored(self.state, "2026-07-24", [answer(id="old", requirements=[
+            {"text": "PHP", "must": True, "met": "yes", "skill": "PHP", "evidence": ""}])])
+        write_scored(self.state, "2026-10-20", [
+            answer(id="hn", hard_no="no visa sponsor"),
+            answer(id="twice", requirements=[
+                {"text": "Python", "must": True, "met": "yes", "skill": "Python", "evidence": ""}])])
+        write_scored(self.state, "2026-10-25", [answer(id="twice", requirements=[
+            {"text": "Go services", "must": True, "met": "yes", "skill": "Go", "evidence": ""}])])
+        records, _ = jh.load_scored(self.state)
+        rows, listings = jh.skill_demand(records, TODAY, 90)
+        self.assertEqual(listings, 1)
+        self.assertEqual([r["skill"] for r in rows], ["Go"])
+
+    def test_match_bullet(self):
+        master = ["cra.md code-quality ratchet [E]; story S2", "igaming-cto.md auth [E]"]
+        words = [jh.src_words(v) for v in master]
+        self.assertEqual(jh.match_bullet("cra.md code-quality ratchet [E]; story S2", master, words), master[0])
+        self.assertEqual(jh.match_bullet("cra.md code-quality ratchet [E]; S2", master, words), master[0])
+        self.assertIsNone(jh.match_bullet("igaming-cto.md review-pipeline recovery [E]; story S7", master, words))
+
+    def test_bullet_usage_counts(self):
+        hunt, apps = self.root / "hunt", self.root / "hunt" / "applications"
+        hunt.mkdir()
+        master = hunt / "cv-master.html"
+        master.write_text('<p data-src="profile: alpha one"></p><p data-src="profile: beta two"></p>'
+                          '<p data-src="profile: gamma three"></p>', encoding="utf-8")
+        (app_note(apps, "2026-10-01-a", status="sent").parent / "cv.html").write_text(
+            '<li data-src="profile: alpha one"></li><li data-src="profile: beta two"></li>')
+        (app_note(apps, "2026-10-02-b", status="drafted").parent / "cv.html").write_text(
+            '<li data-src="profile: alpha one [E]"></li>')
+        (app_note(apps, "2026-10-03-c", status="drafted").parent / "cv.html").write_text(
+            '<li data-src="profile: alpha one"></li><li data-src="notes: something else entirely"></li>')
+        usage = jh.bullet_usage(apps, master)
+        bullets = {b["value"]: b for b in usage["bullets"]}
+        self.assertEqual((usage["cvs"], usage["sent_cvs"]), (3, 1))
+        self.assertEqual((bullets["profile: alpha one"]["used"], bullets["profile: alpha one"]["sent"]), (3, 1))
+        self.assertEqual((bullets["profile: beta two"]["used"], bullets["profile: beta two"]["sent"]), (1, 1))
+        self.assertEqual((bullets["profile: gamma three"]["used"], bullets["profile: gamma three"]["last"]),
+                         (0, ""))
+        self.assertEqual(usage["extra"], {"notes: something else entirely": 1})
+        self.assertFalse(any(b["stale"] for b in usage["bullets"]))
+
+    def test_stale_after_ten_unused(self):
+        hunt, apps = self.root / "hunt", self.root / "hunt" / "applications"
+        hunt.mkdir()
+        master = hunt / "cv-master.html"
+        master.write_text('<p data-src="bullet a"></p><p data-src="bullet b"></p>', encoding="utf-8")
+        for i in range(1, 12):
+            cv = app_note(apps, f"2026-10-{i:02d}-x{i}", status="drafted").parent / "cv.html"
+            srcs = ["bullet a"] + (["bullet b"] if i == 1 else [])
+            cv.write_text("".join(f'<li data-src="{s}"></li>' for s in srcs), encoding="utf-8")
+        bullets = {b["value"]: b for b in jh.bullet_usage(apps, master)["bullets"]}
+        self.assertTrue(bullets["bullet b"]["stale"])
+        self.assertFalse(bullets["bullet a"]["stale"])
+
+    def test_demand_cli_writes_file(self):
+        hunt, cfg = self.root / "hunt", self.root / "config.toml"
+        jh.init(hunt, cfg, TODAY)
+        write_scored(self.state, "2026-10-30", [answer(id="a")])
+        (app_note(hunt / "applications", "2026-10-29-acme", status="drafted").parent / "cv.html").write_text(
+            '<li data-src="profile: identity"></li>')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = jh.main(["--config", str(cfg), "demand", "--state", str(self.state), "--date", "2026-11-01"])
+        self.assertEqual(rc, 0)
+        md = (hunt / "market" / "demand.md").read_text(encoding="utf-8")
+        self.assertIn("## Asked for (last 90 days, 1 listings)", md)
+        self.assertIn("## CV bullet usage (1 tailored CVs", md)
+
+    def test_sort_by_gap_weight(self):
+        req = lambda skill, met: {"text": skill, "must": True, "met": met, "skill": skill, "evidence": ""}  # noqa: E731
+        write_scored(self.state, "2026-11-01", [
+            answer(id="a1", requirements=[req("A", "yes")]),
+            answer(id="a2", requirements=[req("A", "yes")]),
+            answer(id="a3", requirements=[req("A", "yes")]),
+            answer(id="b1", requirements=[req("B", "no")]),
+            answer(id="b2", requirements=[req("B", "no")])])
+        records, _ = jh.load_scored(self.state)
+        rows, listings = jh.skill_demand(records, TODAY, 90)
+        self.assertEqual(listings, 5)
+        self.assertEqual([r["skill"] for r in rows], ["B", "A"])
+
+
+class TestSecrets(unittest.TestCase):
+    def test_secret_env_first(self):
+        def boom(*a, **kw):
+            raise AssertionError("the keychain must not be read when the env var is set")
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "envid"}), \
+                unittest.mock.patch.object(jh.subprocess, "run", boom):
+            self.assertEqual(jh.secret("adzuna_app_id"), "envid")
+
+    def test_secret_keychain_and_missing(self):
+        ok = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="kcid\n", stderr=""))
+        code = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 44, stdout="", stderr="boom"))
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JOBHUNT_ADZUNA_APP_ID", None)
+            with unittest.mock.patch.object(jh.subprocess, "run", ok):
+                self.assertEqual(jh.secret("adzuna_app_id"), "kcid")
+            with unittest.mock.patch.object(jh.subprocess, "run", code):
+                self.assertIsNone(jh.secret("adzuna_app_id"))
+            with unittest.mock.patch.object(jh.subprocess, "run", side_effect=FileNotFoundError):
+                self.assertIsNone(jh.secret("adzuna_app_id"))
+
+    def test_run_redacts_keys_from_errors(self):
+        url = ("timed out: https://api.adzuna.com/v1/api/jobs/nl/search/1"
+               "?app_id=ID123&app_key=KEY456&what=x")
+
+        def broken(c, g):
+            raise OSError(url)
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            summary = jh.run(CFG, state, TODAY, get=None, sources={"adzuna": broken})
+            err = summary["sources"]["adzuna"]["error"]
+            self.assertIn("app_id=REDACTED", err)
+            self.assertIn("app_key=REDACTED", err)
+            runs = (state / "runs.jsonl").read_text()
+            self.assertNotIn("ID123", runs)
+            self.assertNotIn("KEY456", runs)
+
+
+class TestAdzuna(unittest.TestCase):
+    def cfg(self, **boards):
+        return {**CFG, "boards": {**CFG["boards"], "adzuna_queries": ["php"], "adzuna_country": "nl", **boards}}
+
+    def test_maps_results_and_pages(self):
+        def row(i, **kw):
+            r = {"id": f"a{i}", "title": f"Backend {i}", "company": {"display_name": "Acme"},
+                 "location": {"display_name": "Amsterdam, Noord-Holland"}, "redirect_url": f"https://adzuna.nl/{i}",
+                 "created": "2026-10-30T10:00:00Z", "description": "<p>We use PHP.</p>"}
+            r.update(kw)
+            return r
+        first = row(1, title="Senior <strong>PHP</strong> Developer", salary_min=60000, salary_max=72000,
+                    salary_is_predicted="1", contract_type="permanent", contract_time="full_time",
+                    category={"label": "IT Jobs"})
+        page1 = {"results": [first] + [row(i) for i in range(2, 51)]}
+        page2 = {"results": [row(51), row(52)]}
+        get = FakeGet({"/search/1?": page1, "/search/2?": page2})
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "fakeid",
+                                                   "JOBHUNT_ADZUNA_APP_KEY": "fakekey"}):
+            jobs = jh.src_adzuna(self.cfg(), get)
+        self.assertEqual(len(jobs), 52)
+        j = jobs[0]
+        self.assertEqual(j["id"], "adzuna:a1")
+        self.assertEqual(j["title"], "Senior PHP Developer")
+        self.assertEqual(j["location"], "Amsterdam, Noord-Holland, Netherlands")
+        self.assertTrue(j["salary"].endswith("(estimate)"))
+        self.assertIsNone(j["salary_min_usd"], "an estimate must not be compared against the USD floor")
+        self.assertIs(j["snippet"], True)
+        self.assertIn("what=php", get.calls[0])
+        self.assertIn("results_per_page=50", get.calls[0])
+        self.assertIn("sort_by=date", get.calls[0])
+
+    def test_stops_after_short_page_and_dedupes_ids(self):
+        rows = [{"id": str(i), "title": "Backend Engineer", "redirect_url": f"https://adzuna.nl/{i}"}
+                for i in (1, 2, 3)]
+        get = FakeGet({"/search/1?": {"results": rows}})
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "fakeid",
+                                                   "JOBHUNT_ADZUNA_APP_KEY": "fakekey"}):
+            jobs = jh.src_adzuna(self.cfg(adzuna_queries=["php", "node"]), get)
+        self.assertEqual([j["id"] for j in jobs], ["adzuna:1", "adzuna:2", "adzuna:3"])
+        self.assertEqual(len(get.calls), 2, "a short first page ends each query")
+
+    def test_weekdays_limit_calls(self):
+        get = FakeGet({"/search/1?": {"results": []}})
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "fakeid",
+                                                   "JOBHUNT_ADZUNA_APP_KEY": "fakekey"}):
+            with unittest.mock.patch.object(jh, "weekday", return_value="tue"):
+                self.assertEqual(jh.src_adzuna(self.cfg(adzuna_weekdays=["mon"]), get), [])
+                self.assertEqual(get.calls, [], "no API call on a day that isn't listed")
+            with unittest.mock.patch.object(jh, "weekday", return_value="mon"):
+                jh.src_adzuna(self.cfg(adzuna_weekdays=["Mon"]), get)
+        self.assertEqual(len(get.calls), 1)
+
+    def test_missing_key_raises_without_requests(self):
+        get = FakeGet({})
+        with unittest.mock.patch.object(jh, "secret", return_value=None):
+            with self.assertRaises(RuntimeError) as cm:
+                jh.src_adzuna(self.cfg(), get)
+        self.assertIn("SETUP.md", str(cm.exception))
+        self.assertEqual(get.calls, [])
+
+
+class TestYC(unittest.TestCase):
+    def test_parse_yc_title(self):
+        for title, want in [
+            ("Acme (YC W24) Is Hiring a Senior Backend Engineer",
+             {"company": "Acme", "batch": "YC W24", "role": "Senior Backend Engineer", "place": ""}),
+            ("Foo Labs (YC S21) is hiring engineers in London",
+             {"company": "Foo Labs", "batch": "YC S21", "role": "engineers", "place": "London"}),
+            ("Bar (YC W24) Is Hiring Founding Engineers (Remote)",
+             {"company": "Bar", "batch": "YC W24", "role": "Founding Engineers", "place": "Remote"}),
+            ("Baz (YC S19) – Staff Engineer",
+             {"company": "Baz", "batch": "YC S19", "role": "Staff Engineer", "place": ""}),
+            ("We're hiring", {"company": "", "batch": "", "role": "We're hiring", "place": ""}),
+        ]:
+            with self.subTest(title=title):
+                self.assertEqual(jh.parse_yc_title(title), want)
+
+    def test_src_yc_maps_items_and_skips_dead(self):
+        get = FakeGet({
+            "jobstories.json": [1, 2, 3],
+            "/item/1.json": {"id": 1, "type": "job", "title": "Acme (YC W24) Is Hiring a Backend Engineer",
+                             "url": "https://acme.example/jobs/1", "time": 1793485525,
+                             "text": "<p>We use Node. Remote in Europe.</p>"},
+            "/item/2.json": {"id": 2, "type": "job", "dead": True, "title": "Dead (YC W24) Is Hiring"},
+            "/item/3.json": None,
+        })
+        with unittest.mock.patch.object(jh, "YC_PAUSE_S", 0):
+            jobs = jh.src_yc(CFG, get)
+        self.assertEqual([j["id"] for j in jobs], ["yc:1"])
+        j = jobs[0]
+        self.assertEqual(j["company"], "Acme")
+        self.assertEqual(j["title"], "Backend Engineer")
+        self.assertEqual(j["tags"], ["YC W24"])
+        self.assertEqual(j["description"], "We use Node. Remote in Europe.")
+
+    def test_src_yc_fetches_page_only_when_robots_allow(self):
+        job_url = "https://www.ycombinator.com/companies/acme/jobs/abc-backend-engineer"
+        item = {"id": 7, "type": "job", "title": "Acme (YC W24) Is Hiring a Backend Engineer", "url": job_url,
+                "time": 1793485525}
+        page = b"<html><body><p>Acme builds things.</p></body></html>"
+        deny = b"User-agent: *\nDisallow: /companies/\n"
+        allow = b"User-agent: *\nAllow: /\n"
+        for robots, want_desc in ((deny, ""), (allow, "Acme builds things.")):
+            with self.subTest(robots=robots):
+                get = FakeGet({"jobstories.json": [7], "/item/7.json": item, "robots.txt": robots,
+                               "abc-backend-engineer": page})
+                with unittest.mock.patch.object(jh, "YC_PAUSE_S", 0):
+                    jobs = jh.src_yc(CFG, get)
+                self.assertEqual(jobs[0]["description"], want_desc)
+                self.assertEqual(sum("abc-backend-engineer" in u for u in get.calls), 1 if robots is allow else 0)
+
+    def test_yc_location_rule(self):
+        self.assertEqual(jh.reject_reason(job(kind="yc", location="San Francisco", description="We use PHP."),
+                                          CFG, TODAY), "location")
+        self.assertIsNone(jh.reject_reason(job(kind="yc", location="San Francisco",
+                                               description="We use PHP. Relocation offered."), CFG, TODAY))
+
+    def test_yc_title_only_post_reaches_triage_as_snippet(self):
+        # Most YC posts link off-site with no text: only the title filter can judge them.
+        get = FakeGet({"jobstories.json": [9], "/item/9.json": {
+            "id": 9, "type": "job", "title": "Autostep (YC P26) Is Hiring – AI/Software Engineering Contractor",
+            "url": "https://jobs.dover.com/autostep/1", "time": 1793485525}})
+        with unittest.mock.patch.object(jh, "YC_PAUSE_S", 0):
+            j = jh.src_yc(CFG, get)[0]
+        self.assertTrue(j["snippet"])
+        self.assertIsNone(jh.reject_reason(j, CFG, TODAY))
+        self.assertEqual(jh.reject_reason({**j, "title": "Product Designer"}, CFG, TODAY), "title")
 
 
 if __name__ == "__main__":

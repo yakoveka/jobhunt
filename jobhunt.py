@@ -14,15 +14,27 @@
   jobhunt.py dashboard [--apps D] [--out F] [--date YYYY-MM-DD]
       Read applications/*/job.md frontmatter and write <hunt_dir>/dashboard.md (KPIs, sent-by-date
       chart, outcome Sankey, what needs action). Stamps a missing `applied` date on sent+ notes.
+  jobhunt.py score [--state D] [--apps D] [--out F] [--date YYYY-MM-DD] [--id ID]
+      Validate the agent's answers in <state>/scored/*.jsonl, add each up (weights + caps), and write the backlog
+      (<hunt_dir>/backlog.md + a ranked TSV on stdout): scored in the last 21 days, not drafted, dismissed or
+      already applied to. Exits 1 when today's answers have invalid lines. --id prints one listing's breakdown.
+  jobhunt.py check [DIR …] [--apps D] [--date YYYY-MM-DD]
+      Fact-check drafted cv.html / cover-letter.html (default: today's application folders) against the profile
+      and cv-master.html: unbacked numbers, names, credentials, CV bullets without data-src. Writes
+      <app>/check.md; prints "CHECK <n> to check in <m> folders"; exits 1 when anything is flagged.
+  jobhunt.py demand [--state D] [--apps D] [--out F] [--days N] [--date YYYY-MM-DD]
+      Write <hunt_dir>/market/demand.md: skills asked for in the last N days of scored listings (met / partly /
+      missing) and how often each cv-master.html bullet is used in tailored CVs.
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
-Stdlib only. The LLM side (scoring, drafting) lives in SKILL.md; this file never judges fit.
+Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file never judges fit: `score` only adds up the agent's answers.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import email.utils
+import glob
 import html
 import json
 import os
@@ -35,6 +47,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.robotparser
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
@@ -53,6 +66,27 @@ MIN_PLAUSIBLE_ANNUAL = 15000
 
 Get = Callable[[str], bytes]
 Job = dict
+
+
+# ---------- secrets ----------
+
+def secret(name: str) -> str | None:
+    """A secret from the environment first, else the login keychain. Never printed or logged."""
+    if value := os.environ.get(f"JOBHUNT_{name.upper()}"):
+        return value
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", "jobhunt", "-a", name, "-w"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+SECRET_PARAMS = re.compile(r"\b(app_id|app_key)=[^&\s'\"]+")
+
+
+def redact(s: str) -> str:
+    return SECRET_PARAMS.sub(r"\1=REDACTED", s)
 
 
 # ---------- helpers ----------
@@ -80,14 +114,14 @@ class _Text(HTMLParser):
             self.parts.append(data)
 
 
-def text(markup: str | None) -> str:
-    """HTML → plain text, whitespace-collapsed, truncated to DESC_MAX."""
+def text(markup: str | None, limit: int | None = DESC_MAX) -> str:
+    """HTML → plain text, whitespace-collapsed, truncated to `limit` (None = whole text)."""
     if not markup:
         return ""
     p = _Text()
     p.feed(markup)
     lines = (re.sub(r"[ \t\xa0]+", " ", ln).strip() for ln in "".join(p.parts).splitlines())
-    return "\n".join(ln for ln in lines if ln)[:DESC_MAX]
+    return "\n".join(ln for ln in lines if ln)[:limit]
 
 
 def iso_date(value) -> str:
@@ -361,6 +395,124 @@ def src_habr(cfg, get: Get) -> list[Job]:
     return out
 
 
+ADZUNA_PAGES = 2
+ADZUNA_PER_PAGE = 50
+ADZUNA_COUNTRIES = {
+    "at": ("Austria", "EUR"), "au": ("Australia", "AUD"), "be": ("Belgium", "EUR"), "br": ("Brazil", "BRL"),
+    "ca": ("Canada", "CAD"), "ch": ("Switzerland", "CHF"), "de": ("Germany", "EUR"), "es": ("Spain", "EUR"),
+    "fr": ("France", "EUR"), "gb": ("United Kingdom", "GBP"), "in": ("India", "INR"), "it": ("Italy", "EUR"),
+    "mx": ("Mexico", "MXN"), "nl": ("Netherlands", "EUR"), "nz": ("New Zealand", "NZD"), "pl": ("Poland", "PLN"),
+    "sg": ("Singapore", "SGD"), "us": ("United States", "USD"), "za": ("South Africa", "ZAR"),
+}
+
+
+def _adzuna_job(r: dict, country_name: str, currency: str) -> Job:
+    loc = ((r.get("location") or {}).get("display_name") or "").strip()
+    if loc and not loc.endswith(country_name):
+        loc = f"{loc}, {country_name}"
+    predicted = r.get("salary_is_predicted") in ("1", 1)
+    lo, hi = r.get("salary_min"), r.get("salary_max")
+    salary = ""
+    if lo or hi:
+        salary = salary_text(int(lo) if lo else None, int(hi) if hi else None, currency)
+        salary += " /year (estimate)" if predicted else " /year"
+    lo_usd, hi_usd = (None, None) if predicted else usd_range(lo, hi, currency)
+    return mk("adzuna", "adzuna", r["id"], title=text(r.get("title")),
+              company=(r.get("company") or {}).get("display_name", ""), location=loc or country_name,
+              url=r["redirect_url"], posted=iso_date(r.get("created")), salary=salary,
+              salary_min_usd=lo_usd, salary_max_usd=hi_usd,
+              tags=[t for t in (r.get("contract_type"), r.get("contract_time"),
+                                (r.get("category") or {}).get("label")) if t],
+              description=text(r.get("description")), snippet=True)
+
+
+def weekday() -> str:
+    """Today's weekday as 'mon' … 'sun'."""
+    return dt.date.today().strftime("%a").lower()
+
+
+def src_adzuna(cfg, get: Get) -> list[Job]:
+    """Adzuna country search API. The app id/key come from the keychain via `secret` and are redacted from errors.
+    `adzuna_weekdays` (e.g. ["mon"]) limits the calls to those days, for small API quotas."""
+    days = [d.lower() for d in cfg["boards"].get("adzuna_weekdays", [])]
+    if days and weekday() not in days:
+        return []
+    country = cfg["boards"].get("adzuna_country", "nl")
+    if country not in ADZUNA_COUNTRIES:
+        raise ValueError(f"adzuna_country {country!r} not supported")
+    country_name, currency = ADZUNA_COUNTRIES[country]
+    app_id, app_key = secret("adzuna_app_id"), secret("adzuna_app_key")
+    if not app_id or not app_key:
+        raise RuntimeError("no Adzuna key: see SETUP.md (Adzuna)")
+    out: dict[str, Job] = {}
+    for q in cfg["boards"].get("adzuna_queries", []):
+        for page in range(1, ADZUNA_PAGES + 1):
+            params = {"app_id": app_id, "app_key": app_key, "what": q, "results_per_page": ADZUNA_PER_PAGE,
+                      "sort_by": "date", "content-type": "application/json"}
+            url = f"https://api.adzuna.com/v1/api/jobs/{country}/search/{page}?" + urllib.parse.urlencode(params)
+            rows = get_json(get, url).get("results", [])
+            for r in rows:
+                j = _adzuna_job(r, country_name, currency)
+                out.setdefault(j["id"], j)
+            if len(rows) < ADZUNA_PER_PAGE:
+                break
+    return list(out.values())
+
+
+YC_PAUSE_S = 0.2           # between item requests
+YC_TITLE = re.compile(r"^(?P<company>.+?)\s*\((?P<batch>YC [A-Z]\d{2})\)\s*(?:[-–—:|]\s*)?"
+                      r"(?:is\s+hiring\b\s*(?:an?\s+)?)?(?P<role>.*)$", re.I)
+
+
+def parse_yc_title(title: str) -> dict:
+    """'Acme (YC W24) Is Hiring a Senior Backend Engineer' → company, batch, role and place."""
+    m = YC_TITLE.match(title)
+    if not m:
+        return {"company": "", "batch": "", "role": title, "place": ""}
+    role, place = m.group("role").strip(), ""
+    if pm := re.match(r"^(.*?)\s*\((.+)\)$", role):
+        role, place = pm.group(1), pm.group(2)
+    elif pm := re.match(r"^(.*?)\s+in\s+([A-Z].*)$", role):
+        role, place = pm.group(1), pm.group(2)
+    return {"company": m.group("company").strip(), "batch": m.group("batch"),
+            "role": role.strip(" :-–—|"), "place": place.strip()}
+
+
+def src_yc(cfg, get: Get) -> list[Job]:
+    """YC company jobs from the Hacker News jobstories API. The page is read only for kept titles without text."""
+    out: list[Job] = []
+    robots: urllib.robotparser.RobotFileParser | None = None
+    robots_read = False
+    for n, i in enumerate(get_json(get, "https://hacker-news.firebaseio.com/v0/jobstories.json")):
+        if n:
+            time.sleep(YC_PAUSE_S)
+        item = get_json(get, f"https://hacker-news.firebaseio.com/v0/item/{i}.json")
+        if not item or item.get("dead") or item.get("deleted") or item.get("type") != "job":
+            continue
+        title = item.get("title", "")
+        p = parse_yc_title(title)
+        role = p["role"] or title
+        url = item.get("url") or f"https://news.ycombinator.com/item?id={i}"
+        desc = text(item.get("text"))
+        if not desc and "ycombinator.com" in url and re.search(cfg["filters"]["title_role"], title, re.I):
+            if not robots_read:  # once per call; a failed read means no page fetch, not a failed source
+                robots_read = True
+                try:
+                    robots = urllib.robotparser.RobotFileParser()
+                    robots.parse(get("https://www.ycombinator.com/robots.txt").decode("utf-8", "replace").splitlines())
+                except Exception:  # noqa: BLE001
+                    robots = None
+            if robots and robots.can_fetch("jobhunt", url):
+                try:
+                    desc = text(get(url).decode("utf-8", "replace"))
+                except Exception:  # noqa: BLE001
+                    pass
+        out.append(mk("yc", "yc", i, title=role, company=p["company"], location=p["place"], url=url,
+                      posted=iso_date(item.get("time")), tags=[p["batch"]] if p["batch"] else [], description=desc,
+                      snippet=not desc))
+    return out
+
+
 HH_STATE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
 HH_PER_PAGE = 100
 HH_MAX_PAGES = 5
@@ -526,6 +678,7 @@ SOURCES: dict[str, Callable] = {
     "remoteok": src_remoteok, "himalayas": src_himalayas, "wwr": src_wwr, "remotive": src_remotive,
     "workingnomads": src_workingnomads, "jobicy": src_jobicy, "hn": src_hn, "habr": src_habr,
     "headhunter": src_headhunter, "getmatch": src_getmatch, "greenhouse": src_greenhouse, "ashby": src_ashby, "lever": src_lever, "workable": src_workable,
+    "adzuna": src_adzuna, "yc": src_yc,
 }
 # Which config key switches each source on (a truthy bool or a non-empty list).
 SOURCE_KEYS = {
@@ -535,7 +688,7 @@ SOURCE_KEYS = {
     "hn": ("boards", "hn"), "habr": ("boards", "habr_queries"), "headhunter": ("boards", "headhunter_roles"),
     "getmatch": ("boards", "getmatch_queries"),
     "greenhouse": ("ats", "greenhouse"), "ashby": ("ats", "ashby"), "lever": ("ats", "lever"),
-    "workable": ("ats", "workable"),
+    "workable": ("ats", "workable"), "adzuna": ("boards", "adzuna_queries"), "yc": ("boards", "yc"),
 }
 
 
@@ -551,13 +704,16 @@ def reject_reason(j: Job, cfg, today: dt.date) -> str | None:
     rx = lambda key, s: re.search(f[key], s, re.I)  # noqa: E731
     if not rx("title_role", j["title"]) or rx("title_exclude", j["title"]):
         return "title"
+    # Most YC posts link off-site with no text: past the title filter, the agent fetches the page and judges it.
+    if j["kind"] == "yc" and not j["description"]:
+        return None
     blob = " ".join([j["title"], " ".join(j["tags"]), j["description"][:4000]])
     if not rx("stack", blob):
         return "stack"
     if rx("location_exclude", j["location"]):
         return "location"
-    # ATS feeds and HN mix onsite roles in: require an allowed location, or a relocation/visa phrase in the text.
-    if j["kind"] in ("ats", "hn") and not (rx("location_allow", j["location"]) or rx("text_allow", j["description"])):
+    # ATS feeds and HN/YC mix onsite roles in: require an allowed location, or a relocation/visa phrase in the text.
+    if j["kind"] in ("ats", "hn", "yc") and not (rx("location_allow", j["location"]) or rx("text_allow", j["description"])):
         return "location"
     if j["posted"]:
         # hh and getmatch list only open vacancies, so a listed one is still open, like a role on a company's own board.
@@ -570,9 +726,51 @@ def reject_reason(j: Job, cfg, today: dt.date) -> str | None:
     return None
 
 
-def dupkey(j: Job) -> str:
-    norm = lambda s: re.sub(r"[^a-z0-9а-я]+", "", s.lower())  # noqa: E731
-    return f"{norm(j['company'])}|{norm(j['title'])}"
+LEGAL_FORMS = re.compile(r"(?:[\s,]+(?:&\s*co\.?\s*kg|inc|llc|ltd|limited|gmbh|ag|se|b\.?v|plc|s\.?a|sas|srl|oy|ab|as|aps|kg|corp|corporation))+\.?$", re.I)
+GENDER_TAGS = re.compile(r"\(\s*(?:[mwfhd]\s*/\s*[mwfhd](?:\s*/\s*[mwfhdx])?|all genders?)\s*\)|\b[mwf]/[mwf]/[dx]\b", re.I)
+REMOTE_WORDS = re.compile(r"remote|anywhere|worldwide|distributed|удал[её]нн", re.I)
+BOARD_HOSTS = re.compile(r"(^|\.)(remoteok\.com|weworkremotely\.com|remotive\.com|workingnomads\.com|jobicy\.com|himalayas\.app"
+                         r"|ycombinator\.com|habr\.com|headhunter\.[a-z]+|hh\.[a-z]+|rabota\.by|getmatch\.ru|adzuna\.[a-z.]+)$")
+TRACKING_PARAMS = re.compile(r"^(utm_.*|gh_src|source|src|ref|lever-source|trk)$", re.I)
+
+
+def norm_company(name: str) -> str:
+    """'Zalando SE', 'Acme GmbH & Co. KG', 'ООО «Ромашка»' → 'zalando', 'acme', 'ромашка'."""
+    s = re.sub(r"^\s*ооо\s+", "", name.strip(), flags=re.I)
+    return re.sub(r"[^a-z0-9а-яё]+", "", LEGAL_FORMS.sub("", s).lower())
+
+
+def norm_title(title: str) -> str:
+    """Gender tags and punctuation drop out; level words stay, so Senior and Lead never match."""
+    return re.sub(r"[^a-z0-9а-яё+#]+", "", GENDER_TAGS.sub("", title).lower())
+
+
+def norm_place(j: Job) -> str:
+    """'remote' for remote-only boards and remote listings, else the city: the location's first part, letters only."""
+    if j["kind"] == "board" or REMOTE_WORDS.search(j["location"]):
+        return "remote"
+    return re.sub(r"[^a-zа-яё]+", "", re.split(r"[,/|;(·–—]| - ", j["location"], maxsplit=1)[0].lower())
+
+
+def apply_key(url: str) -> str:
+    """The employer's own job link without tracking parameters; '' for job-board links."""
+    p = urllib.parse.urlsplit(url.strip())
+    host = p.netloc.lower().removeprefix("www.")
+    if not host or BOARD_HOSTS.search(host):
+        return ""
+    query = urllib.parse.urlencode([(k, v) for k, v in urllib.parse.parse_qsl(p.query) if not TRACKING_PARAMS.match(k)])
+    return host + p.path.rstrip("/") + (f"?{query}" if query else "")
+
+
+def dupkeys(j: Job) -> list[str]:
+    """Keys a listing is deduped by: its id, company+title+place (never across companies, cities or levels),
+    and the employer's own link. A listing without a company gets no title key."""
+    keys = [j["id"]]
+    if company := norm_company(j["company"]):
+        keys.append(f"t:{company}|{norm_title(j['title'])}|{norm_place(j)}")
+    if link := apply_key(j["url"]):
+        keys.append(f"u:{link}")
+    return keys
 
 
 def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None = None) -> dict:
@@ -592,10 +790,10 @@ def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None 
         try:
             jobs = fn(cfg, get)
         except PartialFetch as e:
-            stat["error"] = f"partial: {e}"
+            stat["error"] = redact(f"partial: {e}")
             jobs = e.jobs
         except Exception as e:  # noqa: BLE001 — one broken source must not stop the run
-            stat["error"] = f"{type(e).__name__}: {e}"
+            stat["error"] = redact(f"{type(e).__name__}: {e}")
             continue
         finally:
             stat["secs"] = round(time.monotonic() - t0, 1)
@@ -606,7 +804,7 @@ def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None 
             if why:
                 stat["rejected"][why] = stat["rejected"].get(why, 0) + 1
                 continue
-            keys = (j["id"], dupkey(j))
+            keys = dupkeys(j)
             if any(k in seen for k in keys):
                 continue
             for k in keys:
@@ -639,6 +837,614 @@ def write_tsv(tsv: Path, jsonl: Path) -> None:
         j["snippet"] = j["description"][:160]
         rows.append("\t".join(clean(j[c])[:200] for c in TSV_COLS))
     tsv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+# ---------- scoring ----------
+# The agent (SKILL.md) judges fit and writes one JSON line per listing into <state>/scored/<date>.jsonl.
+# This code only validates those lines, adds them up and keeps the caps.
+
+WEIGHTS = {"requirements": 45, "role": 20, "location": 15, "seniority": 10, "pay": 10}
+MET = {"yes": 1.0, "partial": 0.5, "no": 0.0}
+MUST_WEIGHT = 3                     # a must-have counts this many times a nice-to-have
+ROLE_LEVELS = ("unrelated", "loosely related", "related", "closely matching")
+SENIORITY = {"fits": 1.0, "below": 0.5, "above": 0.5, "far-below": 0.0, "far-above": 0.0}
+LOCATION = {"fits": 1.0, "stretch": 0.5, "cannot": 0.0}
+PAY = {"above-target": 1.0, "between": 0.75, "unknown": 0.5, "borderline": 0.25, "below-floor": 0.0}
+ADJUST_EACH, ADJUST_TOTAL = 10, 15
+DRAFT_AT, LOOK_AT, ASK_FIRST_AT = 70, 55, 75
+BUCKETS = ("ready", "ask_first", "stretch", "worth_a_look", "low", "skipped")   # also the rank order
+
+
+def validate_answer(a: dict) -> list[str]:
+    """Problems with one answer or dismissal line, as '<field>: <problem>' (empty = valid)."""
+    if not isinstance(a, dict):
+        return ["line: not a JSON object"]
+    p: list[str] = []
+    if not isinstance(a.get("id"), str) or not a["id"]:
+        p.append("id: must be a non-empty string")
+    if "dismissed" in a:
+        d = a["dismissed"]
+        ok = isinstance(d, str)
+        if ok:
+            try:
+                dt.date.fromisoformat(d)
+            except ValueError:
+                ok = False
+        if not ok:
+            p.append("dismissed: must be a YYYY-MM-DD date")
+        if "reason" in a and not isinstance(a["reason"], str):
+            p.append("reason: must be a string")
+        return p
+    for key in ("company", "title", "url", "source", "posted", "why"):
+        if key not in a:
+            p.append(f"{key}: missing")
+        elif not isinstance(a[key], str):
+            p.append(f"{key}: must be a string")
+    if "requirements" not in a:
+        p.append("requirements: missing")
+    elif not isinstance(a["requirements"], list):
+        p.append("requirements: must be a list")
+    else:
+        for i, r in enumerate(a["requirements"]):
+            if not isinstance(r, dict):
+                p.append(f"requirements[{i}]: not a JSON object")
+                continue
+            if not isinstance(r.get("text"), str) or not r["text"]:
+                p.append(f"requirements[{i}].text: must be a non-empty string")
+            if not isinstance(r.get("must"), bool):
+                p.append(f"requirements[{i}].must: must be a bool")
+            if r.get("met") not in MET:
+                p.append(f"requirements[{i}].met: must be one of {'|'.join(MET)}")
+            for key in ("skill", "evidence"):
+                if not isinstance(r.get(key), str):
+                    p.append(f"requirements[{i}].{key}: must be a string")
+    if "role" not in a:
+        p.append("role: missing")
+    elif isinstance(a["role"], bool) or not isinstance(a["role"], int) or not 0 <= a["role"] <= 3:
+        p.append("role: must be an int 0-3")
+    for key, enum in (("seniority", SENIORITY), ("location", LOCATION), ("pay", PAY)):
+        if key not in a:
+            p.append(f"{key}: missing")
+        elif a[key] not in enum:
+            p.append(f"{key}: must be one of {'|'.join(enum)}")
+    if "adjustments" not in a:
+        p.append("adjustments: missing")
+    elif not isinstance(a["adjustments"], list):
+        p.append("adjustments: must be a list")
+    else:
+        for i, x in enumerate(a["adjustments"]):
+            if not isinstance(x, dict):
+                p.append(f"adjustments[{i}]: not a JSON object")
+                continue
+            if not isinstance(x.get("rule"), str) or not x["rule"]:
+                p.append(f"adjustments[{i}].rule: must be a non-empty string")
+            points = x.get("points")
+            if isinstance(points, bool) or not isinstance(points, int) or abs(points) > ADJUST_EACH:
+                p.append(f"adjustments[{i}].points: must be an int with abs <= {ADJUST_EACH}")
+    if "hard_no" not in a:
+        p.append("hard_no: missing")
+    elif a["hard_no"] is not None and (not isinstance(a["hard_no"], str) or not a["hard_no"]):
+        p.append("hard_no: must be null or a non-empty string")
+    if "thin" not in a:
+        p.append("thin: missing")
+    elif not isinstance(a["thin"], bool):
+        p.append("thin: must be a bool")
+    if "red_flags" not in a:
+        p.append("red_flags: missing")
+    elif not isinstance(a["red_flags"], list) or not all(isinstance(x, str) for x in a["red_flags"]):
+        p.append("red_flags: must be a list of strings")
+    return p
+
+
+def score_answer(a: dict) -> dict:
+    """Adds up one answer: each factor's share of its weight (factors that can't be judged are left out and the
+    rest rescaled), plus the adjustments, then the lowest cap that holds. Code never judges fit."""
+    reqs = a["requirements"]
+    shares = {"role": a["role"] / (len(ROLE_LEVELS) - 1), "location": LOCATION[a["location"]],
+              "seniority": SENIORITY[a["seniority"]], "pay": PAY[a["pay"]]}
+    if reqs:
+        weights = [MUST_WEIGHT if r["must"] else 1 for r in reqs]
+        shares["requirements"] = sum(w * MET[r["met"]] for w, r in zip(weights, reqs)) / sum(weights)
+    judged = sum(WEIGHTS[f] for f in shares)
+    adjust = max(-ADJUST_TOTAL, min(ADJUST_TOTAL, sum(x["points"] for x in a["adjustments"])))
+
+    def raw(location_share: float) -> int:
+        parts = {**shares, "location": location_share}
+        return max(0, min(100, round(100 * sum(WEIGHTS[f] * s for f, s in parts.items()) / judged + adjust)))
+
+    must = [r for r in reqs if r["must"]]
+    missed = [r["text"] for r in must if r["met"] == "no"]
+    caps = {}
+    if a["hard_no"]:
+        caps["hard_no"] = (0, f"hard no: {a['hard_no']}")
+    if len(missed) >= 2:
+        caps["must"] = (49, f"{len(missed)} must-haves not met")
+    elif missed:
+        caps["must"] = (69, f"must-have not met: {missed[0]}")
+    # Calibrated 2026-12-05 on past digests: without these two caps, Middle roles and loosely related ones
+    # (old scores 60-62) landed at 77-88 and would have been drafted.
+    if a["role"] <= 1:
+        caps["role"] = (69, f"role {ROLE_LEVELS[a['role']]}")
+    if a["seniority"] not in ("fits", "above"):
+        caps["seniority"] = (69, f"seniority {a['seniority']}")
+    if a["location"] == "cannot":
+        caps["location"] = (49, "location: can't work there")
+    elif a["location"] == "stretch":
+        caps["location"] = (69, "location near-miss: ask first")
+    if a["pay"] == "below-floor":
+        caps["pay"] = (49, "pay below the floor")
+    if a["thin"]:
+        caps["thin"] = (60, "listing too thin to judge")
+
+    def capped(value: int, skip: tuple[str, ...] = ()) -> tuple[int, str]:
+        held = [c for k, c in caps.items() if k not in skip and c[0] < value]
+        return min(held) if held else (value, "")
+
+    uncapped = raw(shares["location"])
+    score, cap_reason = capped(uncapped)
+    if a["hard_no"]:
+        bucket = "skipped"
+    elif a["location"] == "stretch" and not missed and capped(raw(1.0), ("location",))[0] >= ASK_FIRST_AT:
+        bucket = "ask_first"
+    elif missed and capped(uncapped, ("must",))[0] >= DRAFT_AT:
+        bucket = "stretch"
+    elif score >= DRAFT_AT:
+        bucket = "ready"
+    elif score >= LOOK_AT:
+        bucket = "worth_a_look"
+    else:
+        bucket = "low"
+    lines = [f"{f.title()} {round(WEIGHTS[f] * s * 100 / judged)}/{round(WEIGHTS[f] * 100 / judged)}: {why}"
+             for f, s, why in factor_reasons(a, shares)]
+    if adjust:
+        lines.append(f"Adjustments {adjust:+d}: " + ", ".join(f"{x['rule']} ({x['points']:+d})" for x in a["adjustments"]))
+    if cap_reason:
+        lines.append(f"Capped at {score}: {cap_reason}")
+    met = lambda rs: sum(r["met"] == "yes" for r in rs)  # noqa: E731
+    return {"score": score, "bucket": bucket, "cap_reason": cap_reason, "missing_must": len(missed),
+            "share": shares.get("requirements", -1.0),
+            "coverage": f"{met(must)}/{len(must)} must · {met(reqs)}/{len(reqs)} all", "lines": lines}
+
+
+def factor_reasons(a: dict, shares: dict) -> list[tuple[str, float, str]]:
+    """(factor, share, reason) per judged factor, in the order requirements, role, location, seniority, pay."""
+    reqs = a["requirements"]
+    out = []
+    if reqs:
+        yes = sum(r["met"] == "yes" for r in reqs)
+        partial = sum(r["met"] == "partial" for r in reqs)
+        out.append(("requirements", shares["requirements"], f"{yes}/{len(reqs)} met, {partial} partly"))
+    out += [("role", shares["role"], ROLE_LEVELS[a["role"]]),
+            ("location", shares["location"], a["location"]),
+            ("seniority", shares["seniority"], a["seniority"]),
+            ("pay", shares["pay"], a["pay"])]
+    return out
+
+
+BACKLOG_DAYS = 21                   # a listing first scored longer ago drops out
+RECENT_COMPANY_DAYS = 60
+
+
+def load_scored(state: Path) -> tuple[dict[str, dict], list[str]]:
+    """Every answer line under <state>/scored/, latest per id, with the first date it was scored."""
+    records: dict[str, dict] = {}
+    problems: list[str] = []
+    for path in sorted((state / "scored").glob("*.jsonl")):
+        day = dt.date.fromisoformat(path.stem)
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            where = f"scored/{path.name}:{n}: "
+            try:
+                a = json.loads(line)
+            except json.JSONDecodeError:
+                problems.append(where + "line: not valid JSON")
+                continue
+            bad = validate_answer(a)
+            if bad:
+                problems.extend(where + p for p in bad)
+                continue
+            if "dismissed" in a:
+                if a["id"] in records:
+                    records[a["id"]]["dismissed"] = day
+                continue
+            prev = records.get(a["id"])
+            records[a["id"]] = {"answer": a, "first": prev["first"] if prev else day,
+                                "dismissed": prev["dismissed"] if prev else None}
+    return records, problems
+
+
+def backlog(records: dict, apps: Path, today: dt.date) -> tuple[list[dict], dict[str, int]]:
+    """Scored listings still worth showing: not dismissed, drafted, expired or already applied to."""
+    job_ids, links, recent, counts = set(), set(), set(), {}
+
+    def drop(why: str) -> None:
+        counts[why] = counts.get(why, 0) + 1
+
+    for note in apps.glob("*/job.md"):
+        fm = read_frontmatter(note)
+        if fm.get("job_id"):
+            job_ids.add(fm["job_id"])
+        if fm.get("url"):
+            links |= {fm["url"], apply_key(fm["url"])}
+        d = _date(note.parent.name)
+        if fm.get("company") and d and (today - d).days <= RECENT_COMPANY_DAYS:
+            recent.add(norm_company(fm["company"]))
+    links.discard("")
+    rows = []
+    for jid, rec in records.items():
+        a = rec["answer"]
+        s = score_answer(a)
+        if rec["dismissed"]:
+            drop("dismissed")
+        elif jid in job_ids or a["url"] in links or apply_key(a["url"]) in links:
+            drop("drafted")
+        elif (today - rec["first"]).days > BACKLOG_DAYS:
+            drop("expired")
+        elif norm_company(a["company"]) in recent:
+            drop("already applied")
+        elif s["bucket"] == "skipped":
+            drop("skipped")
+        elif s["bucket"] == "low":
+            drop("low")
+        else:
+            rows.append({**s, "id": jid, "company": a["company"], "title": a["title"], "url": a["url"],
+                         "source": a["source"], "why": a["why"], "red_flags": a["red_flags"],
+                         "first": rec["first"].isoformat()})
+    rows.sort(key=lambda r: (BUCKETS.index(r["bucket"]), r["missing_must"], -r["share"], -r["score"],
+                             -dt.date.fromisoformat(r["first"]).toordinal()))
+    return rows, counts
+
+
+def render_backlog(rows: list[dict], counts: dict[str, int], today: dt.date) -> str:
+    """Markdown backlog in the style of render_dashboard: one table per non-empty bucket."""
+    clean = lambda s: str(s).replace("|", "/")  # noqa: E731
+    sections = [("ready", "## Ready to draft (≥ 70)"), ("ask_first", "## Ask first (location near-miss)"),
+                ("stretch", "## Stretch (a must-have not met)"), ("worth_a_look", "## Worth a look (55–69)")]
+    parts = [f"""---
+type: career
+updated: {today.isoformat()}
+tags:
+  - career
+  - job-hunt
+---
+# Job backlog
+
+> Generated by `jobhunt.py score` (daily run): don't edit. Listings scored in the last 21 days, not drafted, dismissed or already applied to. Dismiss one by telling /jobs (or a line in inbox.md).
+"""]
+    for bucket, heading in sections:
+        group = [r for r in rows if r["bucket"] == bucket]
+        if not group:
+            continue
+        lines = [heading, "", "| Score | Coverage | Company | Role | First seen | Why |", "|---|---|---|---|---|---|"]
+        for r in group:
+            company = f"[{r['company']}]({r['url']})" if r["url"] else r["company"]
+            why = r["why"] + (f" · {r['cap_reason']}" if r["cap_reason"] else "")
+            lines.append(f"| {r['score']} | {clean(r['coverage'])} | {clean(company)} | {clean(r['title'])} | "
+                         f"{r['first']} | {clean(why)} |")
+        parts.append("\n".join(lines) + "\n")
+    dropped = ", ".join(f"{n} {k}" for k, n in counts.items()) if counts else "none"
+    parts.append(f"Dropped: {dropped}\n")
+    return "\n".join(parts)
+
+
+# ---------- fact check ----------
+NUM = re.compile(r"(?<![\w.,])(\d{1,3}(?:[, ]\d{3})+(?![\d])|\d{1,3}(?:\.\d{3})+(?![\d.])|\d+(?:[.,]\d+)?)(?:\s?([kKmM])\b|(%|\+))?")
+NUM_WORDS = dict(zip("two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+                     "seventeen eighteen nineteen twenty".split(), range(2, 21)))
+NAME = re.compile(r"(?<![\w./])[A-ZА-ЯЁ][\w+#./]*[\w+#]")
+CREDENTIAL = re.compile(r"certif|licen[cs]ed|accredit|сертифи|лиценз", re.I)
+CREDENTIAL_WINDOW = 40     # chars either side of the credential word whose names are checked
+NAME_STOPWORDS = set("I January February March April May June July August September October November December "
+                     "Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Monday Tuesday Wednesday Thursday Friday "
+                     "Saturday Sunday Dear Hi Hello Regards Best Kind Sincerely Thanks Thank Hiring Team".split())
+
+
+def numbers(s: str) -> list[tuple[str, float]]:
+    """Every number in s as (as written, value): '4,000', '4 000', '4.000' and '4k' are all 4000; '2.5m' is 2.5e6;
+    '30%' and '10+' are 30 and 10. Number words two to twenty count too ('one' is too common to check)."""
+    out = []
+    for m in NUM.finditer(s):
+        raw, mult = m.group(1), (m.group(2) or "").lower()
+        thousands = re.fullmatch(r"\d{1,3}(?:[, ]\d{3})+|\d{1,3}(?:\.\d{3})+", raw)
+        value = float(re.sub(r"[,. ]", "", raw)) if thousands else float(raw.replace(",", "."))
+        out.append((m.group(0).strip(), value * {"k": 1e3, "m": 1e6}.get(mult, 1)))
+    for m in re.finditer(r"\b(" + "|".join(NUM_WORDS) + r")\b", s, re.I):
+        out.append((m.group(1), float(NUM_WORDS[m.group(1).lower()])))
+    return out
+
+
+def sentences(s: str) -> list[str]:
+    """Lines, then sentences: what a finding quotes, and where 'mid-sentence' starts."""
+    return [x.strip() for line in s.splitlines() for x in re.split(r"(?<=[.!?])\s+", line) if x.strip()]
+
+
+def names(sentence: str, everywhere: bool = False) -> list[str]:
+    """Capitalised words (PostgreSQL, Node.js, C#, AWS…) except the sentence's first word and NAME_STOPWORDS;
+    with everywhere=True the first word counts too (used for credential sentences)."""
+    return [m.group(0) for m in NAME.finditer(sentence)
+            if (everywhere or m.start() > 0) and m.group(0) not in NAME_STOPWORDS]
+
+
+def backed_name(token: str, backing: str) -> bool:
+    """Backed as written, or (for 'CI/CD', 'TypeScript/JavaScript') when every slash part is."""
+    found = lambda t: re.search(rf"(?<![\w]){re.escape(t)}(?![\w])", backing, re.I) is not None  # noqa: E731
+    return found(token) or all(p in NAME_STOPWORDS or (p and found(p)) for p in token.split("/"))
+
+
+def load_backing(hunt: Path, profile: list[str]) -> str:
+    """The profile files and the master CV as plain text: everything a draft's claims may rest on."""
+    backing = "\n".join(Path(f).read_text(encoding="utf-8")
+                        for pattern in profile
+                        for f in sorted(glob.glob(os.path.normpath(str(hunt / pattern)))))
+    master = hunt / "cv-master.html"
+    if not master.exists():
+        return backing
+    return "\n".join((backing, text(master.read_text(encoding="utf-8"), limit=None)))
+
+
+class _Provenance(HTMLParser):
+    """(data-src, snippet) for every <li> and the first <p> of the first <section>; the header is ignored."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[tuple[str | None, str]] = []
+        self.header = 0
+        self.section = 0
+        self.captured_p = False
+        self.open: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "header":
+            self.header += 1
+            return
+        if self.header:
+            return
+        if tag == "section":
+            self.section += 1
+        keep = tag == "li" or (tag == "p" and self.section == 1 and not self.captured_p)
+        if keep:
+            if tag == "p":
+                self.captured_p = True
+            self.open.append({"tag": tag, "src": dict(attrs).get("data-src"), "parts": []})
+
+    def handle_endtag(self, tag):
+        if tag == "header":
+            self.header = max(0, self.header - 1)
+            return
+        for i in range(len(self.open) - 1, -1, -1):
+            if self.open[i]["tag"] == tag:
+                frame = self.open.pop(i)
+                snippet = re.sub(r"\s+", " ", "".join(frame["parts"])).strip()[:60]
+                self.out.append((frame["src"], snippet))
+                break
+
+    def handle_data(self, data):
+        if not self.header:
+            for frame in self.open:
+                frame["parts"].append(data)
+
+
+def provenance(markup: str) -> list[tuple[str | None, str]]:
+    """Each CV bullet's data-src and text snippet, in document order."""
+    p = _Provenance()
+    p.feed(markup)
+    return p.out
+
+
+def body(markup: str) -> str:
+    """The draft's text after the header: name and contact details are never checked."""
+    return text(markup.split("</header>", 1)[-1], limit=None)
+
+
+def check_app(app: Path, backing: str) -> list[tuple[str, str, str, str]]:
+    """Everything in a draft that the profile and cv-master.html don't back: (file, kind, token, sentence)."""
+    seen: set[tuple[str, str, str]] = set()
+    out: list[tuple[str, str, str, str]] = []
+
+    def add(fname: str, kind: str, token: str, sentence: str = "") -> None:
+        if (fname, kind, token) not in seen:
+            seen.add((fname, kind, token))
+            out.append((fname, kind, token, sentence))
+
+    backed_numbers = {round(v, 6) for _, v in numbers(backing)}
+    for fname in ("cv.html", "cover-letter.html"):
+        path = app / fname
+        if not path.exists():
+            continue
+        markup = path.read_text(encoding="utf-8")
+        name_backing = backing
+        if fname == "cover-letter.html" and (app / "job.md").exists():
+            name_backing += "\n" + (app / "job.md").read_text(encoding="utf-8")
+        for sentence in sentences(body(markup)):
+            for raw, value in numbers(sentence):
+                if round(value, 6) not in backed_numbers:
+                    add(fname, "number", raw, sentence)
+            for token in names(sentence):
+                if not backed_name(token, name_backing):
+                    add(fname, "name", token, sentence)
+            cred = CREDENTIAL.search(sentence)
+            if cred:
+                # Only the names next to the credential word name the credential; the sentence's first word
+                # (a capitalised verb in Russian) usually doesn't.
+                near = sentence[max(0, cred.start() - CREDENTIAL_WINDOW):cred.end() + CREDENTIAL_WINDOW]
+                suspect = [t for t in names(sentence, everywhere=True) if not CREDENTIAL.search(t) and t in near]
+                if not CREDENTIAL.search(backing) or any(not backed_name(t, name_backing) for t in suspect):
+                    add(fname, "credential", cred.group(0), sentence)
+        if fname == "cv.html":
+            # Only a missing data-src is flagged: tailored CVs cite profile sections in their own words.
+            for src, snippet in provenance(markup):
+                if src is None:
+                    add(fname, "no data-src", snippet)
+    return out
+
+
+def render_check(app_name: str, findings: list[tuple[str, str, str, str]], today: dt.date) -> str:
+    """check.md: one table row per finding, or a single clean line."""
+    parts = [f"""---
+updated: {today.isoformat()}
+tags: [job-hunt]
+---
+# Fact check: {app_name}
+
+> Generated by `jobhunt.py check`: don't edit. Each row is something in the draft that the profile and cv-master.html don't back. Fix the draft, or if it's true, add it to the profile and re-run.
+"""]
+    if not findings:
+        parts.append("Clean: every number, name and credential is backed.\n")
+    else:
+        clean = lambda s: str(s).replace("|", "/")  # noqa: E731
+        lines = ["| File | Kind | Token | Sentence |", "|---|---|---|---|"]
+        lines += [f"| {clean(f)} | {clean(k)} | {clean(t)} | {clean(s)[:160]} |" for f, k, t, s in findings]
+        parts.append("\n".join(lines) + "\n")
+    return "\n".join(parts)
+
+
+def check(apps: list[Path], hunt: Path, profile: list[str], today: dt.date) -> dict[str, int]:
+    """Write check.md for each drafted application; {folder name: findings}. Folders without drafts are skipped."""
+    backing = load_backing(hunt, profile)
+    out = {}
+    for app in apps:
+        if not ((app / "cv.html").exists() or (app / "cover-letter.html").exists()):
+            continue
+        findings = check_app(app, backing)
+        (app / "check.md").write_text(render_check(app.name, findings, today), encoding="utf-8")
+        out[app.name] = len(findings)
+    return out
+
+
+# ---------- demand ----------
+# What recent listings ask for: the skills of the agent's scored answers, counted once per listing.
+# Which master-CV bullets the tailored CVs actually use: the data-src provenance of applications/*/cv.html.
+
+def norm_skill(s: str) -> str:
+    """'Node.js', 'node js' → 'nodejs'; 'C#' and 'C++' keep their suffix; 'Ci-CD' → 'cicd'."""
+    return re.sub(r"[\s.\-]+", "", s.lower())
+
+
+SKILL_MET = ("no", "partial", "yes")     # rank order, best last
+
+
+def skill_demand(records: dict, today: dt.date, days: int) -> tuple[list[dict], int]:
+    """Skills asked for in the last `days` days of scored listings, once per listing: a skill is met as well as
+    its best requirement (yes > partial > no) and is a must when any of its requirements is one."""
+    by_key: dict[str, dict] = {}
+    listings = 0
+    for rec in records.values():
+        a = rec["answer"]
+        if (today - rec["first"]).days > days or a["hard_no"]:
+            continue
+        listings += 1
+        grouped: dict[str, list[dict]] = {}
+        for r in a["requirements"]:
+            key = norm_skill(r["skill"])
+            if key:
+                grouped.setdefault(key, []).append(r)
+        for key, group in grouped.items():
+            row = by_key.setdefault(key, {"spellings": {}, "listings": 0, "must": 0, "met": 0,
+                                          "partial": 0, "missing": 0})
+            for r in group:
+                row["spellings"][r["skill"]] = row["spellings"].get(r["skill"], 0) + 1
+            row["listings"] += 1
+            row["must"] += any(r["must"] for r in group)
+            best = max((r["met"] for r in group), key=SKILL_MET.index)
+            row[{"yes": "met", "partial": "partial", "no": "missing"}[best]] += 1
+    rows = []
+    for row in by_key.values():
+        spellings = row.pop("spellings")
+        rows.append({"skill": max(spellings, key=lambda s: spellings[s]), **row})
+    rows.sort(key=lambda r: (-((r["missing"] + r["partial"]) * r["listings"]), -r["listings"], r["skill"]))
+    return rows, listings
+
+
+def data_srcs(markup: str) -> list[str]:
+    """Every data-src value in document order, unescaped and whitespace-collapsed."""
+    return [re.sub(r"\s+", " ", html.unescape(v)).strip() for v in re.findall(r'data-src="([^"]*)"', markup)]
+
+
+BULLET_MATCH = 0.5
+
+
+def src_words(s: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", s.lower()))
+
+
+def match_bullet(value: str, master_values: list[str], master_words: list[set[str]]) -> str | None:
+    """The master bullet a tailored data-src comes from: itself when equal, else the closest by word overlap
+    (tailored CVs cite the profile in their own words), or None; ties go to the first in master order."""
+    if value in master_values:
+        return value
+    words = src_words(value)
+    best, best_score = None, 0.0
+    for master_value, master_set in zip(master_values, master_words):
+        union = words | master_set
+        score = len(words & master_set) / len(union) if union else 0.0
+        if score > best_score:
+            best, best_score = master_value, score
+    return best if best_score >= BULLET_MATCH else None
+
+
+def bullet_usage(apps: Path, master: Path) -> dict:
+    """How often each cv-master.html bullet appears in tailored CVs: used, in sent ones, last used and stale
+    (none of the newest 10 uses it); plus tailored values that match no master bullet."""
+    master_values = list(dict.fromkeys(data_srcs(master.read_text(encoding="utf-8"))))
+    master_words = [src_words(v) for v in master_values]
+    cvs = sorted(apps.glob("*/cv.html"))
+    used: dict[str, list[str]] = {v: [] for v in master_values}
+    extra: dict[str, int] = {}
+    sent_dirs: set[str] = set()
+    for cv in cvs:
+        note = cv.parent / "job.md"
+        if note.exists() and read_frontmatter(note).get("status") in SENT_PLUS:
+            sent_dirs.add(cv.parent.name)
+        seen: set[str] = set()
+        for value in data_srcs(cv.read_text(encoding="utf-8")):
+            match = match_bullet(value, master_values, master_words)
+            if match is None:
+                extra[value] = extra.get(value, 0) + 1
+            elif match not in seen:
+                seen.add(match)
+                used[match].append(cv.parent.name)
+    newest = {cv.parent.name for cv in cvs[-10:]}
+    bullets = [{"value": value, "used": len(dirs), "sent": sum(1 for d in dirs if d in sent_dirs),
+                "last": max((d[:10] for d in dirs), default=""),
+                "stale": len(cvs) >= 10 and not (set(dirs) & newest)} for value, dirs in used.items()]
+    return {"cvs": len(cvs), "sent_cvs": len(sent_dirs), "bullets": bullets, "extra": extra}
+
+
+def render_demand(skills: list[dict], listings: int, days: int, usage: dict, today: dt.date) -> str:
+    """demand.md: skills asked for in the window and how often each master-CV bullet is used."""
+    clean = lambda s: str(s).replace("|", "/")  # noqa: E731
+    parts = [f"""---
+type: career
+updated: {today.isoformat()}
+tags:
+  - career
+  - job-hunt
+---
+# Market demand
+
+> Generated by `jobhunt.py demand` (weekly run): don't edit. Skills come from the agent's scored answers; bullets from the data-src of tailored CVs.
+"""]
+    lines = [f"## Asked for (last {days} days, {listings} listings)", "",
+             "| Skill | Listings | Must-have | Met | Partly | Missing |", "|---|---|---|---|---|---|"]
+    for r in skills[:40]:
+        lines.append(f"| {clean(r['skill'])} | {r['listings']} | {r['must']} | {r['met']} | {r['partial']} | "
+                     f"{r['missing']} |")
+    if not skills:
+        lines.append("No scored listings in this window.")
+    parts.append("\n".join(lines) + "\n")
+    lines = [f"## CV bullet usage ({usage['cvs']} tailored CVs, {usage['sent_cvs']} sent)", "",
+             "| Bullet (data-src) | Used | In sent | Last used | |", "|---|---|---|---|---|"]
+    for b in usage["bullets"]:
+        lines.append(f"| {clean(b['value'])} | {b['used']} | {b['sent']} | {b['last']} | "
+                     f"{'unused in the last 10' if b['stale'] else ''} |")
+    parts.append("\n".join(lines) + "\n")
+    extra = {value: n for value, n in usage["extra"].items() if n >= 2}
+    if extra:
+        lines = ["### Written often, not in cv-master.html (candidates to add)", ""]
+        lines += [f"- {clean(value)} ({n} CVs)" for value, n in sorted(extra.items(), key=lambda kv: -kv[1])[:15]]
+        parts.append("\n".join(lines) + "\n")
+    return "\n".join(parts)
 
 
 # ---------- dashboard ----------
@@ -949,6 +1755,22 @@ def main(argv=None) -> int:
     d.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
     d.add_argument("--out", type=Path, help="default: <hunt_dir>/dashboard.md")
     d.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    s = sub.add_parser("score")
+    s.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    s.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
+    s.add_argument("--out", type=Path, help="default: <hunt_dir>/backlog.md")
+    s.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    s.add_argument("--id", help="print one listing's breakdown (for fit.md) instead of the backlog")
+    c = sub.add_parser("check")
+    c.add_argument("dirs", nargs="*", help="application folders or names under --apps; default: today's drafts")
+    c.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
+    c.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    m = sub.add_parser("demand")
+    m.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    m.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
+    m.add_argument("--out", type=Path, help="default: <hunt_dir>/market/demand.md")
+    m.add_argument("--days", type=int, default=90)
+    m.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -983,6 +1805,54 @@ def main(argv=None) -> int:
             extra = f" ERROR {st['error']}" if st["error"] else f" rejected={st['rejected']}"
             print(f"{name:14} fetched={st['fetched']:4} new={st['kept']:3}{extra}")
         print(f"NEW {s['new']} → {a.state / 'new' / (a.date.isoformat() + '.jsonl')}")
+        return 0
+
+    if a.cmd == "score":
+        records, problems = load_scored(a.state)
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        if a.id:
+            if a.id not in records:
+                print(f"no scored answer for id {a.id}", file=sys.stderr)
+                return 1
+            s = score_answer(records[a.id]["answer"])
+            print(f"score {s['score']} · {s['bucket']} · {s['coverage']}")
+            print("\n".join(s["lines"]))
+            return 0
+        rows, counts = backlog(records, a.apps or hunt / "applications", a.date)
+        out = a.out or hunt / "backlog.md"
+        out.write_text(render_backlog(rows, counts, a.date), encoding="utf-8")
+        clean = lambda v: re.sub(r"[\t\n\r]+", " ", str(v or ""))  # noqa: E731
+        cols = ("bucket", "score", "coverage", "cap_reason", "company", "title", "first", "id")
+        print("\t".join(("bucket", "score", "coverage", "cap", "company", "title", "first_seen", "id")))
+        for r in rows:
+            print("\t".join(clean(r[k]) for k in cols))
+        print(f"wrote {out}", file=sys.stderr)
+        return 1 if any(Path(p.split(":")[0]).stem == a.date.isoformat() for p in problems) else 0
+
+    if a.cmd == "check":
+        apps = a.apps or hunt / "applications"
+        if a.dirs:
+            dirs = [Path(d) if Path(d).is_dir() else apps / d for d in a.dirs]
+        else:
+            dirs = [p for p in sorted(apps.iterdir()) if p.is_dir() and p.name.startswith(a.date.isoformat() + "-")]
+        results = check(dirs, hunt, c["profile"], a.date)
+        for name, n in results.items():
+            print(f"{name}: {'clean' if not n else f'{n} to check'}")
+        total = sum(results.values())
+        print(f"CHECK {total} to check in {len(results)} folders")
+        return 1 if total else 0
+
+    if a.cmd == "demand":
+        records, problems = load_scored(a.state)
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        skills, listings = skill_demand(records, a.date, a.days)
+        usage = bullet_usage(a.apps or hunt / "applications", hunt / "cv-master.html")
+        out = a.out or hunt / "market" / "demand.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(render_demand(skills, listings, a.days, usage, a.date), encoding="utf-8")
+        print(f"wrote {out}")
         return 0
 
     if not Path(CHROME).exists():

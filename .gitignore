@@ -7,6 +7,7 @@
 /sources.toml
 /cv-master.html
 /dashboard.md
+/backlog.md
 *.pdf
 .DS_Store
 __pycache__/
