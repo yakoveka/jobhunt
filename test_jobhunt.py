@@ -1088,5 +1088,60 @@ class TestCheck(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines()[-1], "CHECK 0 to check in 1 folders")
 
 
+class TestDemand(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_norm_skill(self):
+        for raw, want in [("Node.js", "nodejs"), ("node js", "nodejs"), ("C#", "c#"), ("C++", "c++"),
+                          ("Ci-CD", "cicd")]:
+            with self.subTest(raw=raw):
+                self.assertEqual(jh.norm_skill(raw), want)
+
+    def test_skill_counted_once_per_listing_with_best_met(self):
+        reqs = [{"text": "Python backend", "must": True, "met": "no", "skill": "Python", "evidence": ""},
+                {"text": "python scripting", "must": False, "met": "partial", "skill": "python", "evidence": ""}]
+        write_scored(self.state, "2026-11-01", [answer(requirements=reqs)])
+        records, _ = jh.load_scored(self.state)
+        rows, listings = jh.skill_demand(records, TODAY, 90)
+        self.assertEqual(listings, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["skill"].lower(), "python")
+        self.assertEqual((rows[0]["listings"], rows[0]["must"], rows[0]["met"], rows[0]["partial"],
+                          rows[0]["missing"]), (1, 1, 0, 1, 0))
+
+    def test_window_hard_no_and_latest_answer(self):
+        write_scored(self.state, "2026-07-24", [answer(id="old", requirements=[
+            {"text": "PHP", "must": True, "met": "yes", "skill": "PHP", "evidence": ""}])])
+        write_scored(self.state, "2026-10-20", [
+            answer(id="hn", hard_no="no visa sponsor"),
+            answer(id="twice", requirements=[
+                {"text": "Python", "must": True, "met": "yes", "skill": "Python", "evidence": ""}])])
+        write_scored(self.state, "2026-10-25", [answer(id="twice", requirements=[
+            {"text": "Go services", "must": True, "met": "yes", "skill": "Go", "evidence": ""}])])
+        records, _ = jh.load_scored(self.state)
+        rows, listings = jh.skill_demand(records, TODAY, 90)
+        self.assertEqual(listings, 1)
+        self.assertEqual([r["skill"] for r in rows], ["Go"])
+
+    def test_sort_by_gap_weight(self):
+        req = lambda skill, met: {"text": skill, "must": True, "met": met, "skill": skill, "evidence": ""}  # noqa: E731
+        write_scored(self.state, "2026-11-01", [
+            answer(id="a1", requirements=[req("A", "yes")]),
+            answer(id="a2", requirements=[req("A", "yes")]),
+            answer(id="a3", requirements=[req("A", "yes")]),
+            answer(id="b1", requirements=[req("B", "no")]),
+            answer(id="b2", requirements=[req("B", "no")])])
+        records, _ = jh.load_scored(self.state)
+        rows, listings = jh.skill_demand(records, TODAY, 90)
+        self.assertEqual(listings, 5)
+        self.assertEqual([r["skill"] for r in rows], ["B", "A"])
+
+
 if __name__ == "__main__":
     unittest.main()

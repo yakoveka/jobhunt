@@ -1155,6 +1155,50 @@ def check(apps: list[Path], hunt: Path, profile: list[str], today: dt.date) -> d
     return out
 
 
+# ---------- demand ----------
+# What recent listings ask for: the skills of the agent's scored answers, counted once per listing.
+# Which master-CV bullets the tailored CVs actually use: the data-src provenance of applications/*/cv.html.
+
+def norm_skill(s: str) -> str:
+    """'Node.js', 'node js' → 'nodejs'; 'C#' and 'C++' keep their suffix; 'Ci-CD' → 'cicd'."""
+    return re.sub(r"[\s.\-]+", "", s.lower())
+
+
+SKILL_MET = ("no", "partial", "yes")     # rank order, best last
+
+
+def skill_demand(records: dict, today: dt.date, days: int) -> tuple[list[dict], int]:
+    """Skills asked for in the last `days` days of scored listings, once per listing: a skill is met as well as
+    its best requirement (yes > partial > no) and is a must when any of its requirements is one."""
+    by_key: dict[str, dict] = {}
+    listings = 0
+    for rec in records.values():
+        a = rec["answer"]
+        if (today - rec["first"]).days > days or a["hard_no"]:
+            continue
+        listings += 1
+        grouped: dict[str, list[dict]] = {}
+        for r in a["requirements"]:
+            key = norm_skill(r["skill"])
+            if key:
+                grouped.setdefault(key, []).append(r)
+        for key, group in grouped.items():
+            row = by_key.setdefault(key, {"spellings": {}, "listings": 0, "must": 0, "met": 0,
+                                          "partial": 0, "missing": 0})
+            for r in group:
+                row["spellings"][r["skill"]] = row["spellings"].get(r["skill"], 0) + 1
+            row["listings"] += 1
+            row["must"] += any(r["must"] for r in group)
+            best = max((r["met"] for r in group), key=SKILL_MET.index)
+            row[{"yes": "met", "partial": "partial", "no": "missing"}[best]] += 1
+    rows = []
+    for row in by_key.values():
+        spellings = row.pop("spellings")
+        rows.append({"skill": max(spellings, key=lambda s: spellings[s]), **row})
+    rows.sort(key=lambda r: (-((r["missing"] + r["partial"]) * r["listings"]), -r["listings"], r["skill"]))
+    return rows, listings
+
+
 # ---------- dashboard ----------
 # Source of truth: frontmatter of applications/*/job.md (status, applied, reached, next_action_date…).
 # Pipeline.base gives the live views; this writes the infographic panels Bases can't draw.
