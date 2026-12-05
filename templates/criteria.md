@@ -64,7 +64,7 @@ The daily run judges each factor below and writes it down; `jobhunt.py score` ad
 ### Caps and threshold (applied by code)
 One must-have not met → at most 69 (two or more → 49); role 0–1, seniority below or far off, or a location near-miss → 69; location cannot, pay below the floor → 49; too thin → 60; hard no → 0. A near-miss that would reach 75 with location counted as fits goes to **Ask first**; one that misses exactly one must-have but would reach 70 goes to **Stretch** (two or more misses never do).
 
-**Draft threshold**: ≥ 70. Draft the top 3–5 per day from today's listings and the backlog (fewer if fewer qualify). The rest stay in `backlog.md` for 21 days; already applied to the same company in the last 60 days → dropped.
+**Draft threshold**: ≥ 70. Draft the top 3–5 per day from today's listings and the backlog (fewer if fewer qualify). The rest stay in `backlog.md` for 21 days; already applied to the same company in the last 60 days → dropped (`fetch` also leaves that company's new listings out until then; a `skipped` application doesn't count).
 
 ## Follow-ups
 Your policy for applications that went quiet. Example: "follow up once, 7 days after sending; silent 21 days after that = `ghosted`". Or: "no follow-ups on form submissions; silent 21 days = `ghosted`".

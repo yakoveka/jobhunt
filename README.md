@@ -31,7 +31,7 @@ flowchart LR
   C -. Mondays .-> W[jobhunt.py demand + market/week.md: funnel review + targeting proposals]
 ```
 
-- `jobhunt.py`: stdlib-only Python. It fetches, prefilters, dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, renders PDFs and builds the dashboard. It never judges fit.
+- `jobhunt.py`: stdlib-only Python. It fetches, prefilters (including companies you applied to in the last 60 days), dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, renders PDFs and builds the dashboard. It never judges fit.
 - `SKILL.md`: the `/jobs` Claude Code skill that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `prep <application>`, `offer <application>`, `gaps`, `status`).
 - `run-daily.sh` + `install.sh`: the daily schedule (launchd).
 - `templates/`: what your hunt dir starts from, filled with an example persona.
