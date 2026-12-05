@@ -453,6 +453,24 @@ class TestDedupe(unittest.TestCase):
             summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
         self.assertEqual(summary["new"], 1)
 
+    def test_run_drops_recently_applied_companies_without_marking_seen(self):
+        sources = {"x": lambda c, g: [job(id="x:1", company="Acme GmbH", url="https://e.x/1"),
+                                      job(id="x:2", company="Globex", url="https://e.x/2")]}
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources, recent={"acme"})
+            seen = json.loads((Path(d) / "seen.json").read_text())
+        self.assertEqual(summary["new"], 1)
+        self.assertEqual(summary["sources"]["x"]["rejected"], {"applied": 1})
+        self.assertNotIn("x:1", seen)   # comes back once the 60 days are over
+
+    def test_recent_companies_window_and_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            apps = Path(d)
+            app_note(apps, f"{TODAY - dt.timedelta(days=10)}-acme-x", company="Acme Inc", status="sent")
+            app_note(apps, f"{TODAY - dt.timedelta(days=61)}-old-x", company="Oldco", status="sent")
+            app_note(apps, f"{TODAY - dt.timedelta(days=5)}-skip-x", company="Skipco", status="skipped")
+            self.assertEqual(jh.recent_companies(apps, TODAY), {"acme"})
+
 
 def answer(**kw):
     base = {

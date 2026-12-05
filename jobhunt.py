@@ -773,8 +773,13 @@ def dupkeys(j: Job) -> list[str]:
     return keys
 
 
-def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None = None) -> dict:
-    """One fetch pass. Returns the run summary (also appended to runs.jsonl)."""
+def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None = None,
+        recent: set[str] = frozenset()) -> dict:
+    """One fetch pass. Returns the run summary (also appended to runs.jsonl).
+
+    `recent` holds normalised companies applied to lately (see recent_companies): their rows are dropped before
+    triage and not marked seen, so they come back once the window is over.
+    """
     state.mkdir(parents=True, exist_ok=True)
     seen_path = state / "seen.json"
     seen: dict[str, str] = json.loads(seen_path.read_text()) if seen_path.exists() else {}
@@ -800,7 +805,7 @@ def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None 
             print(f"  {name}: {stat['secs']}s", file=sys.stderr, flush=True)
         stat["fetched"] = len(jobs)
         for j in jobs:
-            why = reject_reason(j, cfg, today)
+            why = reject_reason(j, cfg, today) or ("applied" if norm_company(j["company"]) in recent else None)
             if why:
                 stat["rejected"][why] = stat["rejected"].get(why, 0) + 1
                 continue
@@ -1054,9 +1059,22 @@ def load_scored(state: Path) -> tuple[dict[str, dict], list[str]]:
     return records, problems
 
 
+def recent_companies(apps: Path, today: dt.date) -> set[str]:
+    """Normalised companies with an application folder dated in the last RECENT_COMPANY_DAYS (skipped ones aside)."""
+    recent = set()
+    for note in apps.glob("*/job.md"):
+        fm = read_frontmatter(note)
+        d = _date(note.parent.name)
+        if fm.get("company") and fm.get("status") != "skipped" and d and (today - d).days <= RECENT_COMPANY_DAYS:
+            recent.add(norm_company(fm["company"]))
+    recent.discard("")
+    return recent
+
+
 def backlog(records: dict, apps: Path, today: dt.date) -> tuple[list[dict], dict[str, int]]:
     """Scored listings still worth showing: not dismissed, drafted, expired or already applied to."""
-    job_ids, links, recent, counts = set(), set(), set(), {}
+    job_ids, links, counts = set(), set(), {}
+    recent = recent_companies(apps, today)
 
     def drop(why: str) -> None:
         counts[why] = counts.get(why, 0) + 1
@@ -1067,9 +1085,6 @@ def backlog(records: dict, apps: Path, today: dt.date) -> tuple[list[dict], dict
             job_ids.add(fm["job_id"])
         if fm.get("url"):
             links |= {fm["url"], apply_key(fm["url"])}
-        d = _date(note.parent.name)
-        if fm.get("company") and d and (today - d).days <= RECENT_COMPANY_DAYS:
-            recent.add(norm_company(fm["company"]))
     links.discard("")
     rows = []
     for jid, rec in records.items():
@@ -1800,7 +1815,7 @@ def main(argv=None) -> int:
 
     if a.cmd == "fetch":
         cfg = tomllib.loads((a.sources or hunt / "sources.toml").read_text(encoding="utf-8"))
-        s = run(cfg, a.state, a.date, http_get)
+        s = run(cfg, a.state, a.date, http_get, recent=recent_companies(hunt / "applications", a.date))
         for name, st in s["sources"].items():
             extra = f" ERROR {st['error']}" if st["error"] else f" rejected={st['rejected']}"
             print(f"{name:14} fetched={st['fetched']:4} new={st['kept']:3}{extra}")
