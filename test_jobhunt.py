@@ -1079,6 +1079,12 @@ class TestCheck(unittest.TestCase):
         self.assertIn(("name", "Kubernetes"), {(k, t) for _, k, t, _ in findings})
         self.assertIn("credential", {k for _, k, _, _ in findings})
 
+    def test_credential_checks_only_names_next_to_it(self):
+        (self.vault / "me.md").write_text("AWS Certified Solutions Architect.", encoding="utf-8")
+        self.cv('<ul><li data-src="profile: certs [E]">Оценивал сервисы для переезда организации на новую '
+                'платформу; прошёл сертификацию AWS Solutions Architect.</li></ul>')
+        self.assertEqual(self.findings(), [])
+
     def test_provenance_missing_flagged_free_text_source_passes(self):
         # Tailored CVs cite profile sections in their own words, so only a missing data-src is flagged.
         self.cv('<ul><li>No source bullet.</li><li data-src="profile: Acme, rewritten [E]">Built it at Acme.</li></ul>')

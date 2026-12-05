@@ -1125,6 +1125,7 @@ NUM_WORDS = dict(zip("two three four five six seven eight nine ten eleven twelve
                      "seventeen eighteen nineteen twenty".split(), range(2, 21)))
 NAME = re.compile(r"(?<![\w./])[A-ZА-ЯЁ][\w+#./]*[\w+#]")
 CREDENTIAL = re.compile(r"certif|licen[cs]ed|accredit|сертифи|лиценз", re.I)
+CREDENTIAL_WINDOW = 40     # chars either side of the credential word whose names are checked
 NAME_STOPWORDS = set("I January February March April May June July August September October November December "
                      "Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Monday Tuesday Wednesday Thursday Friday "
                      "Saturday Sunday Dear Hi Hello Regards Best Kind Sincerely Thanks Thank Hiring Team".split())
@@ -1255,7 +1256,10 @@ def check_app(app: Path, backing: str) -> list[tuple[str, str, str, str]]:
                     add(fname, "name", token, sentence)
             cred = CREDENTIAL.search(sentence)
             if cred:
-                suspect = [t for t in names(sentence, everywhere=True) if not CREDENTIAL.search(t)]
+                # Only the names next to the credential word name the credential; the sentence's first word
+                # (a capitalised verb in Russian) usually doesn't.
+                near = sentence[max(0, cred.start() - CREDENTIAL_WINDOW):cred.end() + CREDENTIAL_WINDOW]
+                suspect = [t for t in names(sentence, everywhere=True) if not CREDENTIAL.search(t) and t in near]
                 if not CREDENTIAL.search(backing) or any(not backed_name(t, name_backing) for t in suspect):
                     add(fname, "credential", cred.group(0), sentence)
         if fname == "cv.html":
