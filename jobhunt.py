@@ -67,6 +67,27 @@ Get = Callable[[str], bytes]
 Job = dict
 
 
+# ---------- secrets ----------
+
+def secret(name: str) -> str | None:
+    """A secret from the environment first, else the login keychain. Never printed or logged."""
+    if value := os.environ.get(f"JOBHUNT_{name.upper()}"):
+        return value
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", "jobhunt", "-a", name, "-w"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+SECRET_PARAMS = re.compile(r"\b(app_id|app_key)=[^&\s'\"]+")
+
+
+def redact(s: str) -> str:
+    return SECRET_PARAMS.sub(r"\1=REDACTED", s)
+
+
 # ---------- helpers ----------
 
 class _Text(HTMLParser):
@@ -646,10 +667,10 @@ def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None 
         try:
             jobs = fn(cfg, get)
         except PartialFetch as e:
-            stat["error"] = f"partial: {e}"
+            stat["error"] = redact(f"partial: {e}")
             jobs = e.jobs
         except Exception as e:  # noqa: BLE001 — one broken source must not stop the run
-            stat["error"] = f"{type(e).__name__}: {e}"
+            stat["error"] = redact(f"{type(e).__name__}: {e}")
             continue
         finally:
             stat["secs"] = round(time.monotonic() - t0, 1)

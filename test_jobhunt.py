@@ -6,6 +6,7 @@ import io
 import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1202,6 +1203,43 @@ class TestDemand(unittest.TestCase):
         rows, listings = jh.skill_demand(records, TODAY, 90)
         self.assertEqual(listings, 5)
         self.assertEqual([r["skill"] for r in rows], ["B", "A"])
+
+
+class TestSecrets(unittest.TestCase):
+    def test_secret_env_first(self):
+        def boom(*a, **kw):
+            raise AssertionError("the keychain must not be read when the env var is set")
+        with unittest.mock.patch.dict(os.environ, {"JOBHUNT_ADZUNA_APP_ID": "envid"}), \
+                unittest.mock.patch.object(jh.subprocess, "run", boom):
+            self.assertEqual(jh.secret("adzuna_app_id"), "envid")
+
+    def test_secret_keychain_and_missing(self):
+        ok = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="kcid\n", stderr=""))
+        code = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 44, stdout="", stderr="boom"))
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JOBHUNT_ADZUNA_APP_ID", None)
+            with unittest.mock.patch.object(jh.subprocess, "run", ok):
+                self.assertEqual(jh.secret("adzuna_app_id"), "kcid")
+            with unittest.mock.patch.object(jh.subprocess, "run", code):
+                self.assertIsNone(jh.secret("adzuna_app_id"))
+            with unittest.mock.patch.object(jh.subprocess, "run", side_effect=FileNotFoundError):
+                self.assertIsNone(jh.secret("adzuna_app_id"))
+
+    def test_run_redacts_keys_from_errors(self):
+        url = ("timed out: https://api.adzuna.com/v1/api/jobs/nl/search/1"
+               "?app_id=ID123&app_key=KEY456&what=x")
+
+        def broken(c, g):
+            raise OSError(url)
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            summary = jh.run(CFG, state, TODAY, get=None, sources={"adzuna": broken})
+            err = summary["sources"]["adzuna"]["error"]
+            self.assertIn("app_id=REDACTED", err)
+            self.assertIn("app_key=REDACTED", err)
+            runs = (state / "runs.jsonl").read_text()
+            self.assertNotIn("ID123", runs)
+            self.assertNotIn("KEY456", runs)
 
 
 if __name__ == "__main__":
