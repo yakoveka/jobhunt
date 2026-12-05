@@ -961,5 +961,54 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(jh.load_config(self.cfg)["goal"]["per_week"], 3)
 
 
+CHECK_MASTER = """<!doctype html>
+<html><head><style>p { margin: 12mm 18px; }</style></head><body>
+<header><h1>Alex Example</h1><p>+995 555 12 34 56</p></header>
+<section><p data-src="profile: identity">Senior engineer with 8 years.</p></section>
+<section><ul><li data-src="profile: Acme [E]">Acme engineer, 2019–2024.</li></ul></section>
+</body></html>"""
+
+
+class TestCheck(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.vault = self.root / "vault"
+        self.hunt = self.root / "hunt"
+        self.vault.mkdir()
+        self.hunt.mkdir()
+        (self.vault / "me.md").write_text(
+            "Senior engineer, 8 years. Cut p95 from 900 ms to 250 ms. 4000 commits. "
+            "PostgreSQL, Django, AWS. Acme, 2019–2024.", encoding="utf-8")
+        (self.hunt / "cv-master.html").write_text(CHECK_MASTER, encoding="utf-8")
+        self.app = self.hunt / "applications" / "2026-11-01-globex-backend"
+        self.app.mkdir(parents=True)
+        (self.app / "job.md").write_text("# Globex\n\nGlobex is hiring. 10+ years of Go.", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_numbers_compare_by_value(self):
+        self.assertEqual([v for _, v in jh.numbers("4,000 and 4 000 and 4.000 and 4k")], [4000.0] * 4)
+        self.assertEqual([v for _, v in jh.numbers("2.5m users, 30% faster, 10+ years, 3,5 часа")],
+                         [2500000.0, 30.0, 10.0, 3.5])
+        self.assertEqual([v for _, v in jh.numbers("p95 latency, S1, 900 ms")], [900.0])
+        self.assertEqual([v for _, v in jh.numbers("three engineers, one team")], [3.0])
+        self.assertEqual([v for _, v in jh.numbers("2019–2022")], [2019.0, 2022.0])
+
+    def test_names_skip_sentence_start_and_stopwords(self):
+        self.assertEqual(jh.names("Built APIs in Node.js and C# on AWS."), ["APIs", "Node.js", "C#", "AWS"])
+        self.assertEqual(jh.names("Dear Hiring Team at Globex"), ["Globex"])
+        self.assertEqual(jh.names("Certified Kubernetes Administrator", everywhere=True),
+                         ["Certified", "Kubernetes", "Administrator"])
+
+    def test_sentences(self):
+        self.assertEqual(jh.sentences("One. Two!\nThree"), ["One.", "Two!", "Three"])
+
+    def test_text_limit(self):
+        self.assertEqual(len(jh.text("x" * (jh.DESC_MAX + 10), limit=None)), jh.DESC_MAX + 10)
+        self.assertEqual(len(jh.text("x" * (jh.DESC_MAX + 10))), jh.DESC_MAX)
+
+
 if __name__ == "__main__":
     unittest.main()

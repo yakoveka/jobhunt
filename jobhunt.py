@@ -84,14 +84,14 @@ class _Text(HTMLParser):
             self.parts.append(data)
 
 
-def text(markup: str | None) -> str:
-    """HTML → plain text, whitespace-collapsed, truncated to DESC_MAX."""
+def text(markup: str | None, limit: int | None = DESC_MAX) -> str:
+    """HTML → plain text, whitespace-collapsed, truncated to `limit` (None = whole text)."""
     if not markup:
         return ""
     p = _Text()
     p.feed(markup)
     lines = (re.sub(r"[ \t\xa0]+", " ", ln).strip() for ln in "".join(p.parts).splitlines())
-    return "\n".join(ln for ln in lines if ln)[:DESC_MAX]
+    return "\n".join(ln for ln in lines if ln)[:limit]
 
 
 def iso_date(value) -> str:
@@ -970,6 +970,47 @@ tags:
     dropped = ", ".join(f"{n} {k}" for k, n in counts.items()) if counts else "none"
     parts.append(f"Dropped: {dropped}\n")
     return "\n".join(parts)
+
+
+# ---------- fact check ----------
+NUM = re.compile(r"(?<![\w.,])(\d{1,3}(?:[, ]\d{3})+(?![\d])|\d{1,3}(?:\.\d{3})+(?![\d.])|\d+(?:[.,]\d+)?)(?:\s?([kKmM])\b|(%|\+))?")
+NUM_WORDS = dict(zip("two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+                     "seventeen eighteen nineteen twenty".split(), range(2, 21)))
+NAME = re.compile(r"(?<![\w.])[A-ZА-ЯЁ][\w+#.]*[\w+#]")
+CREDENTIAL = re.compile(r"certif|licen[cs]ed|accredit|сертифи|лиценз", re.I)
+NAME_STOPWORDS = set("I January February March April May June July August September October November December "
+                     "Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Monday Tuesday Wednesday Thursday Friday "
+                     "Saturday Sunday Dear Hi Hello Regards Best Kind Sincerely Thanks Thank Hiring Team".split())
+
+
+def numbers(s: str) -> list[tuple[str, float]]:
+    """Every number in s as (as written, value): '4,000', '4 000', '4.000' and '4k' are all 4000; '2.5m' is 2.5e6;
+    '30%' and '10+' are 30 and 10. Number words two to twenty count too ('one' is too common to check)."""
+    out = []
+    for m in NUM.finditer(s):
+        raw, mult = m.group(1), (m.group(2) or "").lower()
+        thousands = re.fullmatch(r"\d{1,3}(?:[, ]\d{3})+|\d{1,3}(?:\.\d{3})+", raw)
+        value = float(re.sub(r"[,. ]", "", raw)) if thousands else float(raw.replace(",", "."))
+        out.append((m.group(0).strip(), value * {"k": 1e3, "m": 1e6}.get(mult, 1)))
+    for m in re.finditer(r"\b(" + "|".join(NUM_WORDS) + r")\b", s, re.I):
+        out.append((m.group(1), float(NUM_WORDS[m.group(1).lower()])))
+    return out
+
+
+def sentences(s: str) -> list[str]:
+    """Lines, then sentences: what a finding quotes, and where 'mid-sentence' starts."""
+    return [x.strip() for line in s.splitlines() for x in re.split(r"(?<=[.!?])\s+", line) if x.strip()]
+
+
+def names(sentence: str, everywhere: bool = False) -> list[str]:
+    """Capitalised words (PostgreSQL, Node.js, C#, AWS…) except the sentence's first word and NAME_STOPWORDS;
+    with everywhere=True the first word counts too (used for credential sentences)."""
+    return [m.group(0) for m in NAME.finditer(sentence)
+            if (everywhere or m.start() > 0) and m.group(0) not in NAME_STOPWORDS]
+
+
+def backed_name(token: str, backing: str) -> bool:
+    return re.search(rf"(?<![\w]){re.escape(token)}(?![\w])", backing, re.I) is not None
 
 
 # ---------- dashboard ----------
