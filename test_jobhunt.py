@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -448,6 +449,128 @@ class TestDedupe(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
         self.assertEqual(summary["new"], 1)
+
+
+def answer(**kw):
+    base = {
+        "id": "himalayas:abc", "company": "Acme", "title": "Senior Backend Engineer",
+        "url": "https://himalayas.app/companies/acme/jobs/abc", "source": "himalayas", "posted": "2026-10-30",
+        "requirements": [{"text": "5+ years Node.js", "must": True, "met": "yes", "skill": "Node.js",
+                          "evidence": "cv: EPAM bullet 2"}],
+        "role": 3, "seniority": "fits", "location": "fits", "pay": "above-target",
+        "adjustments": [], "hard_no": None, "thin": False, "why": "one line", "red_flags": [],
+    }
+    base.update(kw)
+    return base
+
+
+class TestScore(unittest.TestCase):
+    def test_perfect_answer_is_100_and_ready(self):
+        s = jh.score_answer(answer())
+        self.assertEqual((s["score"], s["bucket"]), (100, "ready"))
+        self.assertEqual(s["coverage"], "1/1 must · 1/1 all")
+        self.assertEqual(s["cap_reason"], "")
+
+    def test_no_requirements_rescales_other_factors(self):
+        s = jh.score_answer(answer(requirements=[], pay="unknown"))
+        self.assertEqual(s["score"], round(100 * (20 + 15 + 10 + 5) / 55))
+        self.assertEqual(s["score"], 91)
+        self.assertEqual(s["share"], -1.0)
+
+    def test_one_missed_must_caps_69_and_is_stretch(self):
+        reqs = [{"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""},
+                {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        s = jh.score_answer(answer(requirements=reqs))
+        self.assertEqual((s["score"], s["bucket"]), (69, "stretch"))
+        self.assertTrue(s["cap_reason"].startswith("must-have not met: "))
+        self.assertEqual(s["missing_must"], 1)
+
+    def test_two_missed_musts_cap_49(self):
+        reqs = [{"text": "Node", "must": True, "met": "no", "skill": "Node", "evidence": ""},
+                {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        self.assertEqual(jh.score_answer(answer(requirements=reqs))["score"], 49)
+
+    def test_adjustments_clamped_and_never_lift_past_a_cap(self):
+        adj = [{"rule": f"r{i}", "points": 10} for i in range(4)]
+        self.assertEqual(jh.score_answer(answer(adjustments=adj))["score"], 100)
+        missed = [{"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""},
+                  {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        self.assertEqual(jh.score_answer(answer(requirements=missed, adjustments=adj))["score"], 69)
+
+    def test_location_stretch_strong_listing_is_ask_first(self):
+        s = jh.score_answer(answer(location="stretch"))
+        self.assertEqual((s["bucket"], s["score"]), ("ask_first", 69))
+
+    def test_location_stretch_weak_listing_is_not_ask_first(self):
+        s = jh.score_answer(answer(role=0, pay="borderline", location="stretch"))
+        self.assertEqual((s["score"], s["bucket"]), (65, "worth_a_look"))
+
+    def test_hard_no_scores_zero_and_is_skipped(self):
+        s = jh.score_answer(answer(hard_no="no sponsorship"))
+        self.assertEqual((s["score"], s["bucket"]), (0, "skipped"))
+
+    def test_thin_listing_caps_60(self):
+        self.assertEqual(jh.score_answer(answer(thin=True))["score"], 60)
+
+    def test_lines_name_each_factor_and_the_cap(self):
+        lines = jh.score_answer(answer())["lines"]
+        for line, name in zip(lines, ("Requirements ", "Role ", "Location ", "Seniority ", "Pay ")):
+            self.assertTrue(line.startswith(name), line)
+        reqs = [{"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""},
+                {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
+        self.assertTrue(jh.score_answer(answer(requirements=reqs))["lines"][-1].startswith("Capped at 69:"))
+
+    def test_validate_names_fields(self):
+        problems = jh.validate_answer(answer(role=4, location="maybe",
+                                             adjustments=[{"rule": "x", "points": 12}]))
+        self.assertIn("role: must be an int 0-3", problems)
+        self.assertIn("location: must be one of fits|stretch|cannot", problems)
+        self.assertTrue(any(p.startswith("adjustments[0].points") for p in problems))
+        no_why = answer()
+        del no_why["why"]
+        self.assertIn("why: missing", jh.validate_answer(no_why))
+        self.assertEqual(jh.validate_answer({"id": "a", "dismissed": "2026-11-02"}), [])
+        self.assertTrue(jh.validate_answer({"id": "a", "dismissed": "soon"}))
+        self.assertEqual(jh.validate_answer(answer()), [])
+        bad_met = [{"text": "Go", "must": True, "met": "maybe", "skill": "Go", "evidence": ""}]
+        self.assertTrue(any(p.startswith("requirements[0].met")
+                            for p in jh.validate_answer(answer(requirements=bad_met))))
+
+    def test_property_invariants(self):
+        rng = random.Random(7)
+        for _ in range(2000):
+            reqs = [{"text": f"r{i}", "must": rng.random() < 0.5, "met": rng.choice(list(jh.MET)),
+                     "skill": "", "evidence": ""} for i in range(rng.randint(0, 6))]
+            a = answer(requirements=reqs, role=rng.randint(0, 3), seniority=rng.choice(list(jh.SENIORITY)),
+                       location=rng.choice(list(jh.LOCATION)), pay=rng.choice(list(jh.PAY)),
+                       thin=rng.random() < 0.2,
+                       adjustments=[{"rule": f"a{i}", "points": rng.randint(-10, 10)}
+                                    for i in range(rng.randint(0, 3))])
+            score = jh.score_answer(a)["score"]
+            self.assertTrue(0 <= score <= 100, a)
+            if any(r["must"] and r["met"] == "no" for r in reqs):
+                self.assertLessEqual(score, 69, a)
+            better = []
+            for i, r in enumerate(reqs):
+                if r["met"] == "partial":
+                    better.append({**a, "requirements": reqs[:i] + [{**r, "met": "yes"}] + reqs[i + 1:]})
+                elif r["met"] == "no":
+                    better.append({**a, "requirements": reqs[:i] + [{**r, "met": "partial"}] + reqs[i + 1:]})
+            if a["role"] < 3:
+                better.append({**a, "role": a["role"] + 1})
+            ladder = ["cannot", "stretch", "fits"]
+            if a["location"] in ladder[:-1]:
+                better.append({**a, "location": ladder[ladder.index(a["location"]) + 1]})
+            for steps in (["far-below", "below", "fits"], ["far-above", "above", "fits"]):
+                if a["seniority"] in steps[:-1]:
+                    better.append({**a, "seniority": steps[steps.index(a["seniority"]) + 1]})
+            pay_steps = ["below-floor", "borderline", "unknown", "between", "above-target"]
+            if a["pay"] in pay_steps[:-1]:
+                better.append({**a, "pay": pay_steps[pay_steps.index(a["pay"]) + 1]})
+            if a["thin"]:
+                better.append({**a, "thin": False})
+            for b in better:
+                self.assertGreaterEqual(jh.score_answer(b)["score"], score, b)
 
 
 class TestRun(unittest.TestCase):

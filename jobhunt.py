@@ -683,6 +683,184 @@ def write_tsv(tsv: Path, jsonl: Path) -> None:
     tsv.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
+# ---------- scoring ----------
+# The agent (SKILL.md) judges fit and writes one JSON line per listing into <state>/scored/<date>.jsonl.
+# This code only validates those lines, adds them up and keeps the caps.
+
+WEIGHTS = {"requirements": 45, "role": 20, "location": 15, "seniority": 10, "pay": 10}
+MET = {"yes": 1.0, "partial": 0.5, "no": 0.0}
+MUST_WEIGHT = 3                     # a must-have counts this many times a nice-to-have
+ROLE_LEVELS = ("unrelated", "loosely related", "related", "closely matching")
+SENIORITY = {"fits": 1.0, "below": 0.5, "above": 0.5, "far-below": 0.0, "far-above": 0.0}
+LOCATION = {"fits": 1.0, "stretch": 0.5, "cannot": 0.0}
+PAY = {"above-target": 1.0, "between": 0.75, "unknown": 0.5, "borderline": 0.25, "below-floor": 0.0}
+ADJUST_EACH, ADJUST_TOTAL = 10, 15
+DRAFT_AT, LOOK_AT, ASK_FIRST_AT = 70, 55, 75
+BUCKETS = ("ready", "ask_first", "stretch", "worth_a_look", "low", "skipped")   # also the rank order
+
+
+def validate_answer(a: dict) -> list[str]:
+    """Problems with one answer or dismissal line, as '<field>: <problem>' (empty = valid)."""
+    if not isinstance(a, dict):
+        return ["line: not a JSON object"]
+    p: list[str] = []
+    if not isinstance(a.get("id"), str) or not a["id"]:
+        p.append("id: must be a non-empty string")
+    if "dismissed" in a:
+        d = a["dismissed"]
+        ok = isinstance(d, str)
+        if ok:
+            try:
+                dt.date.fromisoformat(d)
+            except ValueError:
+                ok = False
+        if not ok:
+            p.append("dismissed: must be a YYYY-MM-DD date")
+        if "reason" in a and not isinstance(a["reason"], str):
+            p.append("reason: must be a string")
+        return p
+    for key in ("company", "title", "url", "source", "posted", "why"):
+        if key not in a:
+            p.append(f"{key}: missing")
+        elif not isinstance(a[key], str):
+            p.append(f"{key}: must be a string")
+    if "requirements" not in a:
+        p.append("requirements: missing")
+    elif not isinstance(a["requirements"], list):
+        p.append("requirements: must be a list")
+    else:
+        for i, r in enumerate(a["requirements"]):
+            if not isinstance(r, dict):
+                p.append(f"requirements[{i}]: not a JSON object")
+                continue
+            if not isinstance(r.get("text"), str) or not r["text"]:
+                p.append(f"requirements[{i}].text: must be a non-empty string")
+            if not isinstance(r.get("must"), bool):
+                p.append(f"requirements[{i}].must: must be a bool")
+            if r.get("met") not in MET:
+                p.append(f"requirements[{i}].met: must be one of {'|'.join(MET)}")
+            for key in ("skill", "evidence"):
+                if not isinstance(r.get(key), str):
+                    p.append(f"requirements[{i}].{key}: must be a string")
+    if "role" not in a:
+        p.append("role: missing")
+    elif isinstance(a["role"], bool) or not isinstance(a["role"], int) or not 0 <= a["role"] <= 3:
+        p.append("role: must be an int 0-3")
+    for key, enum in (("seniority", SENIORITY), ("location", LOCATION), ("pay", PAY)):
+        if key not in a:
+            p.append(f"{key}: missing")
+        elif a[key] not in enum:
+            p.append(f"{key}: must be one of {'|'.join(enum)}")
+    if "adjustments" not in a:
+        p.append("adjustments: missing")
+    elif not isinstance(a["adjustments"], list):
+        p.append("adjustments: must be a list")
+    else:
+        for i, x in enumerate(a["adjustments"]):
+            if not isinstance(x, dict):
+                p.append(f"adjustments[{i}]: not a JSON object")
+                continue
+            if not isinstance(x.get("rule"), str) or not x["rule"]:
+                p.append(f"adjustments[{i}].rule: must be a non-empty string")
+            points = x.get("points")
+            if isinstance(points, bool) or not isinstance(points, int) or abs(points) > ADJUST_EACH:
+                p.append(f"adjustments[{i}].points: must be an int with abs <= {ADJUST_EACH}")
+    if "hard_no" not in a:
+        p.append("hard_no: missing")
+    elif a["hard_no"] is not None and (not isinstance(a["hard_no"], str) or not a["hard_no"]):
+        p.append("hard_no: must be null or a non-empty string")
+    if "thin" not in a:
+        p.append("thin: missing")
+    elif not isinstance(a["thin"], bool):
+        p.append("thin: must be a bool")
+    if "red_flags" not in a:
+        p.append("red_flags: missing")
+    elif not isinstance(a["red_flags"], list) or not all(isinstance(x, str) for x in a["red_flags"]):
+        p.append("red_flags: must be a list of strings")
+    return p
+
+
+def score_answer(a: dict) -> dict:
+    """Adds up one answer: each factor's share of its weight (factors that can't be judged are left out and the
+    rest rescaled), plus the adjustments, then the lowest cap that holds. Code never judges fit."""
+    reqs = a["requirements"]
+    shares = {"role": a["role"] / (len(ROLE_LEVELS) - 1), "location": LOCATION[a["location"]],
+              "seniority": SENIORITY[a["seniority"]], "pay": PAY[a["pay"]]}
+    if reqs:
+        weights = [MUST_WEIGHT if r["must"] else 1 for r in reqs]
+        shares["requirements"] = sum(w * MET[r["met"]] for w, r in zip(weights, reqs)) / sum(weights)
+    judged = sum(WEIGHTS[f] for f in shares)
+    adjust = max(-ADJUST_TOTAL, min(ADJUST_TOTAL, sum(x["points"] for x in a["adjustments"])))
+
+    def raw(location_share: float) -> int:
+        parts = {**shares, "location": location_share}
+        return max(0, min(100, round(100 * sum(WEIGHTS[f] * s for f, s in parts.items()) / judged + adjust)))
+
+    must = [r for r in reqs if r["must"]]
+    missed = [r["text"] for r in must if r["met"] == "no"]
+    caps = {}
+    if a["hard_no"]:
+        caps["hard_no"] = (0, f"hard no: {a['hard_no']}")
+    if len(missed) >= 2:
+        caps["must"] = (49, f"{len(missed)} must-haves not met")
+    elif missed:
+        caps["must"] = (69, f"must-have not met: {missed[0]}")
+    if a["seniority"].startswith("far-"):
+        caps["seniority"] = (69, f"seniority {a['seniority']}")
+    if a["location"] == "cannot":
+        caps["location"] = (49, "location: can't work there")
+    elif a["location"] == "stretch":
+        caps["location"] = (69, "location near-miss: ask first")
+    if a["pay"] == "below-floor":
+        caps["pay"] = (49, "pay below the floor")
+    if a["thin"]:
+        caps["thin"] = (60, "listing too thin to judge")
+
+    def capped(value: int, skip: tuple[str, ...] = ()) -> tuple[int, str]:
+        held = [c for k, c in caps.items() if k not in skip and c[0] < value]
+        return min(held) if held else (value, "")
+
+    uncapped = raw(shares["location"])
+    score, cap_reason = capped(uncapped)
+    if a["hard_no"]:
+        bucket = "skipped"
+    elif a["location"] == "stretch" and not missed and capped(raw(1.0), ("location",))[0] >= ASK_FIRST_AT:
+        bucket = "ask_first"
+    elif missed and capped(uncapped, ("must",))[0] >= DRAFT_AT:
+        bucket = "stretch"
+    elif score >= DRAFT_AT:
+        bucket = "ready"
+    elif score >= LOOK_AT:
+        bucket = "worth_a_look"
+    else:
+        bucket = "low"
+    lines = [f"{f.title()} {round(WEIGHTS[f] * s * 100 / judged)}/{round(WEIGHTS[f] * 100 / judged)}: {why}"
+             for f, s, why in factor_reasons(a, shares)]
+    if adjust:
+        lines.append(f"Adjustments {adjust:+d}: " + ", ".join(f"{x['rule']} ({x['points']:+d})" for x in a["adjustments"]))
+    if cap_reason:
+        lines.append(f"Capped at {score}: {cap_reason}")
+    met = lambda rs: sum(r["met"] == "yes" for r in rs)  # noqa: E731
+    return {"score": score, "bucket": bucket, "cap_reason": cap_reason, "missing_must": len(missed),
+            "share": shares.get("requirements", -1.0),
+            "coverage": f"{met(must)}/{len(must)} must · {met(reqs)}/{len(reqs)} all", "lines": lines}
+
+
+def factor_reasons(a: dict, shares: dict) -> list[tuple[str, float, str]]:
+    """(factor, share, reason) per judged factor, in the order requirements, role, location, seniority, pay."""
+    reqs = a["requirements"]
+    out = []
+    if reqs:
+        yes = sum(r["met"] == "yes" for r in reqs)
+        partial = sum(r["met"] == "partial" for r in reqs)
+        out.append(("requirements", shares["requirements"], f"{yes}/{len(reqs)} met, {partial} partly"))
+    out += [("role", shares["role"], ROLE_LEVELS[a["role"]]),
+            ("location", shares["location"], a["location"]),
+            ("seniority", shares["seniority"], a["seniority"]),
+            ("pay", shares["pay"], a["pay"])]
+    return out
+
+
 # ---------- dashboard ----------
 # Source of truth: frontmatter of applications/*/job.md (status, applied, reached, next_action_date…).
 # Pipeline.base gives the live views; this writes the infographic panels Bases can't draw.
