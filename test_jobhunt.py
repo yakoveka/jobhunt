@@ -493,6 +493,15 @@ class TestScore(unittest.TestCase):
                 {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}]
         self.assertEqual(jh.score_answer(answer(requirements=reqs))["score"], 49)
 
+    def test_two_missed_musts_are_never_stretch(self):
+        # A strong listing otherwise (8 of 10 musts, +15 adjustments) still misses two must-haves: not a stretch.
+        reqs = [{"text": f"r{i}", "must": True, "met": "no" if i < 2 else "yes", "skill": f"s{i}", "evidence": ""}
+                for i in range(10)]
+        adj = [{"rule": "Fresh", "points": 5}, {"rule": "Direct company posting", "points": 5},
+               {"rule": "Names Georgia or Tbilisi", "points": 5}]
+        s = jh.score_answer(answer(requirements=reqs, adjustments=adj))
+        self.assertEqual((s["score"], s["bucket"]), (49, "low"))
+
     def test_adjustments_clamped_and_never_lift_past_a_cap(self):
         adj = [{"rule": f"r{i}", "points": 10} for i in range(4)]
         self.assertEqual(jh.score_answer(answer(adjustments=adj))["score"], 100)

@@ -986,7 +986,7 @@ def score_answer(a: dict) -> dict:
         bucket = "skipped"
     elif a["location"] == "stretch" and not missed and capped(raw(1.0), ("location",))[0] >= ASK_FIRST_AT:
         bucket = "ask_first"
-    elif missed and capped(uncapped, ("must",))[0] >= DRAFT_AT:
+    elif len(missed) == 1 and capped(uncapped, ("must",))[0] >= DRAFT_AT:
         bucket = "stretch"
     elif score >= DRAFT_AT:
         bucket = "ready"

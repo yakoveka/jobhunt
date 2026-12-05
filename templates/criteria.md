@@ -62,7 +62,7 @@ The daily run judges each factor below and writes it down; `jobhunt.py score` ad
 - **Agency / marketplace**: −5
 
 ### Caps and threshold (applied by code)
-One must-have not met → at most 69 (two or more → 49); role 0–1, seniority below or far off, or a location near-miss → 69; location cannot, pay below the floor → 49; too thin → 60; hard no → 0. A near-miss that would reach 75 with location counted as fits goes to **Ask first**; one that misses a must-have but would reach 70 goes to **Stretch**.
+One must-have not met → at most 69 (two or more → 49); role 0–1, seniority below or far off, or a location near-miss → 69; location cannot, pay below the floor → 49; too thin → 60; hard no → 0. A near-miss that would reach 75 with location counted as fits goes to **Ask first**; one that misses exactly one must-have but would reach 70 goes to **Stretch** (two or more misses never do).
 
 **Draft threshold**: ≥ 70. Draft the top 3–5 per day from today's listings and the backlog (fewer if fewer qualify). The rest stay in `backlog.md` for 21 days; already applied to the same company in the last 60 days → dropped.
 
