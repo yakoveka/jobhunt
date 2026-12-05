@@ -387,6 +387,69 @@ class TestFilter(unittest.TestCase):
         self.assertIsNone(self.reason(job(salary_max_usd=4000)), "small numbers look monthly: ambiguous, keep")
 
 
+class TestDedupe(unittest.TestCase):
+    def test_norm_company_drops_legal_forms(self):
+        for raw, want in [("Zalando SE", "zalando"), ("Acme GmbH & Co. KG", "acme"), ("ООО «Ромашка»", "ромашка"),
+                          ("Mozilla Corporation", "mozilla"), ("Atlas", "atlas"), ("Visma AS", "visma")]:
+            with self.subTest(raw=raw):
+                self.assertEqual(jh.norm_company(raw), want)
+
+    def test_norm_title_drops_gender_tags_keeps_level(self):
+        base = jh.norm_title("Senior Backend Engineer")
+        for tagged in ("Senior Backend Engineer (m/w/d)", "Senior Backend Engineer (f/m/x)",
+                       "Senior Backend Engineer (all genders)", "Senior Backend Engineer m/f/d"):
+            with self.subTest(tagged=tagged):
+                self.assertEqual(jh.norm_title(tagged), base)
+        self.assertNotEqual(jh.norm_title("Lead Backend Engineer"), base)
+
+    def test_norm_place(self):
+        self.assertEqual(jh.norm_place(job(kind="board", location="Germany, Netherlands")), "remote")
+        self.assertEqual(jh.norm_place(job(kind="ats", location="Berlin, Germany")), "berlin")
+        self.assertEqual(jh.norm_place(job(kind="ats", location="10115 Berlin")), "berlin")
+        self.assertEqual(jh.norm_place(job(kind="ats", location="Amsterdam (remote)")), "remote")
+        self.assertEqual(jh.norm_place(job(kind="hh", location="Тбилиси")), "тбилиси")
+
+    def test_apply_key(self):
+        self.assertEqual(jh.apply_key("https://www.acme.com/careers/123/?utm_source=x&gh_jid=5"),
+                         "acme.com/careers/123?gh_jid=5")
+        self.assertEqual(jh.apply_key("https://remoteok.com/remote-jobs/1"), "")
+        self.assertEqual(jh.apply_key("https://tbilisi.headhunter.ge/vacancy/1"), "")
+        self.assertEqual(jh.apply_key(""), "")
+
+    def test_run_merges_legal_forms_and_gender_tags_across_sources(self):
+        sources = {"a": lambda c, g: [job(id="a:1", company="Acme GmbH",
+                                          title="Senior Backend Engineer (m/w/d)", url="https://e.x/a1")],
+                   "b": lambda c, g: [job(id="b:1", source="b", company="Acme", url="https://e.x/b1")]}
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
+        self.assertEqual(summary["new"], 1)
+
+    def test_run_keeps_other_cities_levels_and_companyless_rows(self):
+        reloc = "We use PHP. Relocation offered."
+        sources = {"g": lambda c, g: [
+            job(id="g:1", kind="ats", location="Berlin", url="https://e.x/g1", description=reloc),
+            job(id="g:2", kind="ats", location="Paris", url="https://e.x/g2", description=reloc)],
+            "x": lambda c, g: [
+                job(id="x:2", title="Lead Backend Engineer", url="https://e.x/2"),
+                job(id="x:3", url="https://e.x/3")],
+            "w": lambda c, g: [
+                job(id="w:1", company="", url="https://e.x/w1"),
+                job(id="w:2", company="", url="https://e.x/w2")]}
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
+        self.assertEqual(summary["new"], 6)
+
+    def test_run_merges_same_employer_link(self):
+        sources = {"greenhouse": lambda c, g: [
+            job(id="greenhouse:acme:1", kind="ats", url="https://acme.com/jobs/1?gh_src=li", location="Remote")],
+            "lever": lambda c, g: [
+            job(id="lever:acme:9", kind="ats", company="Acme Inc", title="Backend Engineer, Platform",
+                url="https://acme.com/jobs/1", location="Remote")]}
+        with tempfile.TemporaryDirectory() as d:
+            summary = jh.run(CFG, Path(d), TODAY, get=None, sources=sources)
+        self.assertEqual(summary["new"], 1)
+
+
 class TestRun(unittest.TestCase):
     def test_run_dedupes_across_sources_and_runs_and_writes_outputs(self):
         with tempfile.TemporaryDirectory() as d:

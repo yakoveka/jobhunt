@@ -570,9 +570,51 @@ def reject_reason(j: Job, cfg, today: dt.date) -> str | None:
     return None
 
 
-def dupkey(j: Job) -> str:
-    norm = lambda s: re.sub(r"[^a-z0-9а-я]+", "", s.lower())  # noqa: E731
-    return f"{norm(j['company'])}|{norm(j['title'])}"
+LEGAL_FORMS = re.compile(r"(?:[\s,]+(?:&\s*co\.?\s*kg|inc|llc|ltd|limited|gmbh|ag|se|b\.?v|plc|s\.?a|sas|srl|oy|ab|as|aps|kg|corp|corporation))+\.?$", re.I)
+GENDER_TAGS = re.compile(r"\(\s*(?:[mwfhd]\s*/\s*[mwfhd](?:\s*/\s*[mwfhdx])?|all genders?)\s*\)|\b[mwf]/[mwf]/[dx]\b", re.I)
+REMOTE_WORDS = re.compile(r"remote|anywhere|worldwide|distributed|удал[её]нн", re.I)
+BOARD_HOSTS = re.compile(r"(^|\.)(remoteok\.com|weworkremotely\.com|remotive\.com|workingnomads\.com|jobicy\.com|himalayas\.app"
+                         r"|ycombinator\.com|habr\.com|headhunter\.[a-z]+|hh\.[a-z]+|rabota\.by|getmatch\.ru|adzuna\.[a-z.]+)$")
+TRACKING_PARAMS = re.compile(r"^(utm_.*|gh_src|source|src|ref|lever-source|trk)$", re.I)
+
+
+def norm_company(name: str) -> str:
+    """'Zalando SE', 'Acme GmbH & Co. KG', 'ООО «Ромашка»' → 'zalando', 'acme', 'ромашка'."""
+    s = re.sub(r"^\s*ооо\s+", "", name.strip(), flags=re.I)
+    return re.sub(r"[^a-z0-9а-яё]+", "", LEGAL_FORMS.sub("", s).lower())
+
+
+def norm_title(title: str) -> str:
+    """Gender tags and punctuation drop out; level words stay, so Senior and Lead never match."""
+    return re.sub(r"[^a-z0-9а-яё+#]+", "", GENDER_TAGS.sub("", title).lower())
+
+
+def norm_place(j: Job) -> str:
+    """'remote' for remote-only boards and remote listings, else the city: the location's first part, letters only."""
+    if j["kind"] == "board" or REMOTE_WORDS.search(j["location"]):
+        return "remote"
+    return re.sub(r"[^a-zа-яё]+", "", re.split(r"[,/|;(·–—]| - ", j["location"], maxsplit=1)[0].lower())
+
+
+def apply_key(url: str) -> str:
+    """The employer's own job link without tracking parameters; '' for job-board links."""
+    p = urllib.parse.urlsplit(url.strip())
+    host = p.netloc.lower().removeprefix("www.")
+    if not host or BOARD_HOSTS.search(host):
+        return ""
+    query = urllib.parse.urlencode([(k, v) for k, v in urllib.parse.parse_qsl(p.query) if not TRACKING_PARAMS.match(k)])
+    return host + p.path.rstrip("/") + (f"?{query}" if query else "")
+
+
+def dupkeys(j: Job) -> list[str]:
+    """Keys a listing is deduped by: its id, company+title+place (never across companies, cities or levels),
+    and the employer's own link. A listing without a company gets no title key."""
+    keys = [j["id"]]
+    if company := norm_company(j["company"]):
+        keys.append(f"t:{company}|{norm_title(j['title'])}|{norm_place(j)}")
+    if link := apply_key(j["url"]):
+        keys.append(f"u:{link}")
+    return keys
 
 
 def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None = None) -> dict:
@@ -606,7 +648,7 @@ def run(cfg, state: Path, today: dt.date, get: Get | None, sources: dict | None 
             if why:
                 stat["rejected"][why] = stat["rejected"].get(why, 0) + 1
                 continue
-            keys = (j["id"], dupkey(j))
+            keys = dupkeys(j)
             if any(k in seen for k in keys):
                 continue
             for k in keys:
