@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Tests for jobhunt.py. Run: python3 -B -m unittest discover -s ~/.claude/skills/jobs
 import datetime as dt
+import contextlib
+import io
 import json
 import os
 import random
@@ -571,6 +573,100 @@ class TestScore(unittest.TestCase):
                 better.append({**a, "thin": False})
             for b in better:
                 self.assertGreaterEqual(jh.score_answer(b)["score"], score, b)
+
+
+def write_scored(state: Path, day: str, lines: list) -> None:
+    d = state / "scored"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{day}.jsonl").write_text(
+        "\n".join(x if isinstance(x, str) else json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+
+class TestBacklog(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.apps = self.root / "apps"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_latest_answer_wins_first_seen_kept(self):
+        write_scored(self.state, "2026-10-28", [answer(id="a", role=0)])
+        write_scored(self.state, "2026-11-01", [answer(id="a", role=3)])
+        records, problems = jh.load_scored(self.state)
+        self.assertEqual(problems, [])
+        self.assertEqual(list(records), ["a"])
+        self.assertEqual(records["a"]["first"], dt.date(2026, 10, 28))
+        self.assertEqual(records["a"]["answer"]["role"], 3)
+        self.assertEqual(jh.load_scored(self.root / "missing"), ({}, []))
+
+    def test_invalid_lines_reported_with_file_and_line(self):
+        write_scored(self.state, "2026-11-01", [answer(id="a"), "not json", {"id": "b"}])
+        records, problems = jh.load_scored(self.state)
+        self.assertIn("scored/2026-11-01.jsonl:2: line: not valid JSON", problems)
+        self.assertTrue(any(p.startswith("scored/2026-11-01.jsonl:3: company: missing") for p in problems))
+        self.assertIn("a", records)
+
+    def test_backlog_drops_dismissed_drafted_expired_and_recent_company(self):
+        write_scored(self.state, "2026-10-20", [answer(id="keep", company="Acme Corp", url="https://e.x/keep"),
+                                                answer(id="dis", url="https://e.x/dis"),
+                                                answer(id="dr", url="https://e.x/dr")])
+        write_scored(self.state, "2026-10-02", [answer(id="old", url="https://e.x/old")])
+        write_scored(self.state, "2026-10-25", [answer(id="rc", company="Globex GmbH", url="https://e.x/rc"),
+                                                answer(id="low", role=0, pay="below-floor", url="https://e.x/low")])
+        write_scored(self.state, "2026-11-01", [{"id": "dis", "dismissed": "2026-11-01"}])
+        app_note(self.apps, "2026-10-15-globex-x", company="Globex")
+        app_note(self.apps, "2026-10-30-dr", company="Initech", job_id="dr")
+        records, _ = jh.load_scored(self.state)
+        rows, counts = jh.backlog(records, self.apps, TODAY)
+        self.assertEqual([r["id"] for r in rows], ["keep"])
+        self.assertEqual(counts, {"dismissed": 1, "drafted": 1, "expired": 1, "already applied": 1, "low": 1})
+
+    def test_backlog_rank_order(self):
+        must = {"text": "Node", "must": True, "met": "yes", "skill": "Node", "evidence": ""}
+        missed = {"text": "Go", "must": True, "met": "no", "skill": "Go", "evidence": ""}
+        write_scored(self.state, "2026-11-01", [
+            answer(id="low", role=1, pay="borderline", url="https://e.x/low",
+                   requirements=[{**must, "met": "partial"}]),
+            answer(id="stretch", requirements=[must, missed], url="https://e.x/stretch"),
+            answer(id="ask", location="stretch", url="https://e.x/ask"),
+            answer(id="top", role=3, requirements=[must], url="https://e.x/top"),
+            answer(id="second", role=2, requirements=[must], url="https://e.x/second")])
+        records, _ = jh.load_scored(self.state)
+        rows, _ = jh.backlog(records, self.apps, TODAY)
+        self.assertEqual([r["id"] for r in rows], ["top", "second", "ask", "stretch", "low"])
+
+    def test_render_backlog_sections_and_links(self):
+        write_scored(self.state, "2026-11-01", [
+            answer(id="keep", company="Acme", url="https://acme.com/jobs/1", why="good match"),
+            answer(id="dr", url="https://e.x/dr")])
+        app_note(self.apps, "2026-10-31-dr", company="Initech", job_id="dr")
+        records, _ = jh.load_scored(self.state)
+        rows, counts = jh.backlog(records, self.apps, TODAY)
+        md = jh.render_backlog(rows, counts, TODAY)
+        self.assertIn("# Job backlog", md)
+        self.assertIn("## Ready to draft (≥ 70)", md)
+        self.assertNotIn("## Ask first", md)
+        self.assertIn("[Acme](https://acme.com/jobs/1)", md)
+        self.assertIn("Dropped: 1 drafted", md)
+
+    def test_score_cli_writes_backlog_and_fails_on_invalid_today(self):
+        hunt, cfg = self.root / "hunt", self.root / "config.toml"
+        jh.init(hunt, cfg, TODAY)
+        write_scored(self.state, "2026-11-01", [answer(id="a"), "not json"])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = jh.main(["--config", str(cfg), "score", "--state", str(self.state), "--date", "2026-11-01"])
+        self.assertEqual(rc, 1)
+        self.assertTrue((hunt / "backlog.md").exists())
+        self.assertEqual(out.getvalue().splitlines()[0],
+                         "bucket\tscore\tcoverage\tcap\tcompany\ttitle\tfirst_seen\tid")
+        write_scored(self.state, "2026-11-01", [answer(id="a")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(jh.main(["--config", str(cfg), "score", "--state", str(self.state),
+                                      "--date", "2026-11-01"]), 0)
 
 
 class TestRun(unittest.TestCase):
