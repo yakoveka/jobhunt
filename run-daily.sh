@@ -56,8 +56,10 @@ ADD=(--add-dir "$STATE" --add-dir "${CONFIG:h}")
 for d in "${(@)DIRS[2,-1]}"; do ADD+=(--add-dir "$d"); done
 
 # Bash is limited to jobhunt.py (score, check, demand); any other command is denied, since -p can't prompt.
+# JOBHUNT_HEADLESS=1 tells PreToolUse hooks that auto-approve commands (e.g. "read-only" tiers) to stand down:
+# the run reads untrusted listings, so only --allowedTools may decide.
 run_claude() {  # $1 = slash command
-  ( cd "$HUNT" && "$CLAUDE" -p "$1" --model opus --effort high --permission-mode acceptEdits \
+  ( cd "$HUNT" && JOBHUNT_HEADLESS=1 "$CLAUDE" -p "$1" --model opus --effort high --permission-mode acceptEdits \
       --allowedTools "Read Write Edit Glob Grep WebFetch WebSearch Bash(python3 ~/.claude/skills/jobs/jobhunt.py *)" \
       "${ADD[@]}" --name "jobs-${1#/jobs }-$TODAY" )
 }
