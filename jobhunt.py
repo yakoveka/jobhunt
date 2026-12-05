@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import email.utils
+import glob
 import html
 import json
 import os
@@ -1011,6 +1012,147 @@ def names(sentence: str, everywhere: bool = False) -> list[str]:
 
 def backed_name(token: str, backing: str) -> bool:
     return re.search(rf"(?<![\w]){re.escape(token)}(?![\w])", backing, re.I) is not None
+
+
+def load_backing(hunt: Path, profile: list[str]) -> tuple[str, set[str]]:
+    """The profile files and the master CV as plain text, plus every data-src value in cv-master.html."""
+    backing = "\n".join(Path(f).read_text(encoding="utf-8")
+                        for pattern in profile
+                        for f in sorted(glob.glob(os.path.normpath(str(hunt / pattern)))))
+    master = hunt / "cv-master.html"
+    if not master.exists():
+        return backing, set()
+    markup = master.read_text(encoding="utf-8")
+    srcs = {re.sub(r"\s+", " ", html.unescape(s)).strip()
+            for s in re.findall(r'data-src="([^"]*)"', markup)}
+    return "\n".join((backing, text(markup, limit=None))), srcs
+
+
+class _Provenance(HTMLParser):
+    """(data-src, snippet) for every <li> and the first <p> of the first <section>; the header is ignored."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[tuple[str | None, str]] = []
+        self.header = 0
+        self.section = 0
+        self.captured_p = False
+        self.open: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "header":
+            self.header += 1
+            return
+        if self.header:
+            return
+        if tag == "section":
+            self.section += 1
+        keep = tag == "li" or (tag == "p" and self.section == 1 and not self.captured_p)
+        if keep:
+            if tag == "p":
+                self.captured_p = True
+            self.open.append({"tag": tag, "src": dict(attrs).get("data-src"), "parts": []})
+
+    def handle_endtag(self, tag):
+        if tag == "header":
+            self.header = max(0, self.header - 1)
+            return
+        for i in range(len(self.open) - 1, -1, -1):
+            if self.open[i]["tag"] == tag:
+                frame = self.open.pop(i)
+                snippet = re.sub(r"\s+", " ", "".join(frame["parts"])).strip()[:60]
+                self.out.append((frame["src"], snippet))
+                break
+
+    def handle_data(self, data):
+        if not self.header:
+            for frame in self.open:
+                frame["parts"].append(data)
+
+
+def provenance(markup: str) -> list[tuple[str | None, str]]:
+    """Each CV bullet's data-src and text snippet, in document order."""
+    p = _Provenance()
+    p.feed(markup)
+    return p.out
+
+
+def body(markup: str) -> str:
+    """The draft's text after the header: name and contact details are never checked."""
+    return text(markup.split("</header>", 1)[-1], limit=None)
+
+
+def check_app(app: Path, backing: str, master_srcs: set[str]) -> list[tuple[str, str, str, str]]:
+    """Everything in a draft that the profile and cv-master.html don't back: (file, kind, token, sentence)."""
+    seen: set[tuple[str, str, str]] = set()
+    out: list[tuple[str, str, str, str]] = []
+
+    def add(fname: str, kind: str, token: str, sentence: str = "") -> None:
+        if (fname, kind, token) not in seen:
+            seen.add((fname, kind, token))
+            out.append((fname, kind, token, sentence))
+
+    backed_numbers = {round(v, 6) for _, v in numbers(backing)}
+    for fname in ("cv.html", "cover-letter.html"):
+        path = app / fname
+        if not path.exists():
+            continue
+        markup = path.read_text(encoding="utf-8")
+        name_backing = backing
+        if fname == "cover-letter.html" and (app / "job.md").exists():
+            name_backing += "\n" + (app / "job.md").read_text(encoding="utf-8")
+        for sentence in sentences(body(markup)):
+            for raw, value in numbers(sentence):
+                if round(value, 6) not in backed_numbers:
+                    add(fname, "number", raw, sentence)
+            for token in names(sentence):
+                if not backed_name(token, name_backing):
+                    add(fname, "name", token, sentence)
+            cred = CREDENTIAL.search(sentence)
+            if cred:
+                suspect = [t for t in names(sentence, everywhere=True) if not CREDENTIAL.search(t)]
+                if not CREDENTIAL.search(backing) or any(not backed_name(t, name_backing) for t in suspect):
+                    add(fname, "credential", cred.group(0), sentence)
+        if fname == "cv.html":
+            for src, snippet in provenance(markup):
+                if src is None:
+                    add(fname, "no data-src", snippet)
+                elif re.sub(r"\s+", " ", src).strip() not in master_srcs:
+                    add(fname, "unknown data-src", re.sub(r"\s+", " ", src).strip(), snippet)
+    return out
+
+
+def render_check(app_name: str, findings: list[tuple[str, str, str, str]], today: dt.date) -> str:
+    """check.md: one table row per finding, or a single clean line."""
+    parts = [f"""---
+updated: {today.isoformat()}
+tags: [job-hunt]
+---
+# Fact check: {app_name}
+
+> Generated by `jobhunt.py check`: don't edit. Each row is something in the draft that the profile and cv-master.html don't back. Fix the draft, or if it's true, add it to the profile and re-run.
+"""]
+    if not findings:
+        parts.append("Clean: every number, name and credential is backed.\n")
+    else:
+        clean = lambda s: str(s).replace("|", "/")  # noqa: E731
+        lines = ["| File | Kind | Token | Sentence |", "|---|---|---|---|"]
+        lines += [f"| {clean(f)} | {clean(k)} | {clean(t)} | {clean(s)[:160]} |" for f, k, t, s in findings]
+        parts.append("\n".join(lines) + "\n")
+    return "\n".join(parts)
+
+
+def check(apps: list[Path], hunt: Path, profile: list[str], today: dt.date) -> dict[str, int]:
+    """Write check.md for each drafted application; {folder name: findings}. Folders without drafts are skipped."""
+    backing, master_srcs = load_backing(hunt, profile)
+    out = {}
+    for app in apps:
+        if not ((app / "cv.html").exists() or (app / "cover-letter.html").exists()):
+            continue
+        findings = check_app(app, backing, master_srcs)
+        (app / "check.md").write_text(render_check(app.name, findings, today), encoding="utf-8")
+        out[app.name] = len(findings)
+    return out
 
 
 # ---------- dashboard ----------

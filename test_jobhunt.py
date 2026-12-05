@@ -1009,6 +1009,70 @@ class TestCheck(unittest.TestCase):
         self.assertEqual(len(jh.text("x" * (jh.DESC_MAX + 10), limit=None)), jh.DESC_MAX + 10)
         self.assertEqual(len(jh.text("x" * (jh.DESC_MAX + 10))), jh.DESC_MAX)
 
+    def cv(self, body: str, header: str = "<header><p>+995 555 12 34 56</p></header>") -> Path:
+        path = self.app / "cv.html"
+        path.write_text(
+            '<!doctype html><html><head><style>p { margin: 12mm 18px; }</style></head><body>'
+            + header
+            + '<section><p data-src="profile: identity">Senior engineer, 8 years.</p>'
+            + body
+            + '<!-- 99 variants --></section></body></html>', encoding="utf-8")
+        return path
+
+    def cover(self, body: str) -> Path:
+        path = self.app / "cover-letter.html"
+        path.write_text(
+            '<!doctype html><html><head><style>p { margin: 12mm 18px; }</style></head><body>'
+            '<header><p>+995 555 12 34 56</p></header><section><p>' + body + '</p></section>'
+            '</body></html>', encoding="utf-8")
+        return path
+
+    def findings(self):
+        backing, master_srcs = jh.load_backing(self.hunt, ["../vault/me.md"])
+        return jh.check_app(self.app, backing, master_srcs)
+
+    def test_invented_percent_flagged_and_reformatted_number_passes(self):
+        self.cv('<ul><li data-src="profile: Acme [E]">Cut costs by 40% across 4,000 commits at Acme.</li></ul>')
+        self.assertEqual([(k, t) for _, k, t, _ in self.findings()], [("number", "40%")])
+
+    def test_listing_number_flagged_in_cover_letter_but_listing_name_passes(self):
+        sentence = "I have 10+ years and would love to join Globex."
+        self.cover(sentence)
+        self.assertEqual([(k, t) for _, k, t, _ in self.findings()], [("number", "10+")])
+        self.cv(f"<p>{sentence}</p>")
+        kinds = {(k, t) for _, k, t, _ in self.findings()}
+        self.assertIn(("number", "10+"), kinds)
+        self.assertIn(("name", "Globex"), kinds)
+
+    def test_unbacked_name_and_credential(self):
+        self.cv('<ul><li data-src="profile: Acme [E]">Ran Kubernetes clusters.</li>'
+                '<li data-src="profile: Acme [E]">AWS Certified Solutions Architect.</li></ul>')
+        findings = self.findings()
+        self.assertIn(("name", "Kubernetes"), {(k, t) for _, k, t, _ in findings})
+        self.assertIn("credential", {k for _, k, _, _ in findings})
+
+    def test_provenance_missing_and_unknown(self):
+        self.cv('<ul><li>No source bullet.</li><li data-src="profile: made up">Made up claim.</li></ul>')
+        kinds = {(k, t) for _, k, t, _ in self.findings()}
+        self.assertIn(("no data-src", "No source bullet."), kinds)
+        self.assertIn(("unknown data-src", "profile: made up"), kinds)
+
+    def test_header_css_and_comments_ignored(self):
+        self.cv("")
+        self.assertEqual(self.findings(), [])
+
+    def test_check_writes_check_md_and_skips_stub_folders(self):
+        self.cv("<p>Cut costs by 40% at Acme.</p>")
+        stub = self.hunt / "applications" / "2026-11-01-stub"
+        stub.mkdir()
+        (stub / "job.md").write_text("# Stub", encoding="utf-8")
+        self.assertEqual(jh.check([self.app, stub], self.hunt, ["../vault/me.md"], TODAY),
+                         {"2026-11-01-globex-backend": 1})
+        self.assertIn("| cv.html | number | 40% |", (self.app / "check.md").read_text(encoding="utf-8"))
+        self.cv("")
+        jh.check([self.app], self.hunt, ["../vault/me.md"], TODAY)
+        self.assertIn("Clean:", (self.app / "check.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
