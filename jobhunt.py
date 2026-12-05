@@ -1123,7 +1123,7 @@ tags:
 NUM = re.compile(r"(?<![\w.,])(\d{1,3}(?:[, ]\d{3})+(?![\d])|\d{1,3}(?:\.\d{3})+(?![\d.])|\d+(?:[.,]\d+)?)(?:\s?([kKmM])\b|(%|\+))?")
 NUM_WORDS = dict(zip("two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
                      "seventeen eighteen nineteen twenty".split(), range(2, 21)))
-NAME = re.compile(r"(?<![\w.])[A-ZА-ЯЁ][\w+#.]*[\w+#]")
+NAME = re.compile(r"(?<![\w./])[A-ZА-ЯЁ][\w+#./]*[\w+#]")
 CREDENTIAL = re.compile(r"certif|licen[cs]ed|accredit|сертифи|лиценз", re.I)
 NAME_STOPWORDS = set("I January February March April May June July August September October November December "
                      "Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Monday Tuesday Wednesday Thursday Friday "
@@ -1157,7 +1157,9 @@ def names(sentence: str, everywhere: bool = False) -> list[str]:
 
 
 def backed_name(token: str, backing: str) -> bool:
-    return re.search(rf"(?<![\w]){re.escape(token)}(?![\w])", backing, re.I) is not None
+    """Backed as written, or (for 'CI/CD', 'TypeScript/JavaScript') when every slash part is."""
+    found = lambda t: re.search(rf"(?<![\w]){re.escape(t)}(?![\w])", backing, re.I) is not None  # noqa: E731
+    return found(token) or all(p in NAME_STOPWORDS or (p and found(p)) for p in token.split("/"))
 
 
 def load_backing(hunt: Path, profile: list[str]) -> str:

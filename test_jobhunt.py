@@ -1024,6 +1024,13 @@ class TestCheck(unittest.TestCase):
         self.assertEqual(jh.names("Certified Kubernetes Administrator", everywhere=True),
                          ["Certified", "Kubernetes", "Administrator"])
 
+    def test_slash_compound_is_one_name_backed_by_its_parts(self):
+        self.assertEqual(jh.names("Shipped CI/CD with TypeScript/JavaScript."), ["CI/CD", "TypeScript/JavaScript"])
+        self.assertTrue(jh.backed_name("CI/CD", "CI and CD pipelines"))
+        self.assertTrue(jh.backed_name("CI/CD", "we use CI/CD"))
+        self.assertTrue(jh.backed_name("Sep/Oct", ""))
+        self.assertFalse(jh.backed_name("TypeScript/JavaScript", "TypeScript"))
+
     def test_sentences(self):
         self.assertEqual(jh.sentences("One. Two!\nThree"), ["One.", "Two!", "Three"])
 
