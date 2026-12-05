@@ -18,6 +18,10 @@
       Validate the agent's answers in <state>/scored/*.jsonl, add each up (weights + caps), and write the backlog
       (<hunt_dir>/backlog.md + a ranked TSV on stdout): scored in the last 21 days, not drafted, dismissed or
       already applied to. Exits 1 when today's answers have invalid lines.
+  jobhunt.py check [DIR …] [--apps D] [--date YYYY-MM-DD]
+      Fact-check drafted cv.html / cover-letter.html (default: today's application folders) against the profile
+      and cv-master.html: unbacked numbers, names, credentials, CV bullets without valid data-src. Writes
+      <app>/check.md; prints "CHECK <n> to check in <m> folders"; exits 1 when anything is flagged.
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
 Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file never judges fit: `score` only adds up the agent's answers.
@@ -1468,6 +1472,10 @@ def main(argv=None) -> int:
     s.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
     s.add_argument("--out", type=Path, help="default: <hunt_dir>/backlog.md")
     s.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    c = sub.add_parser("check")
+    c.add_argument("dirs", nargs="*", help="application folders or names under --apps; default: today's drafts")
+    c.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
+    c.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -1518,6 +1526,19 @@ def main(argv=None) -> int:
             print("\t".join(clean(r[k]) for k in cols))
         print(f"wrote {out}", file=sys.stderr)
         return 1 if any(Path(p.split(":")[0]).stem == a.date.isoformat() for p in problems) else 0
+
+    if a.cmd == "check":
+        apps = a.apps or hunt / "applications"
+        if a.dirs:
+            dirs = [Path(d) if Path(d).is_dir() else apps / d for d in a.dirs]
+        else:
+            dirs = [p for p in sorted(apps.iterdir()) if p.is_dir() and p.name.startswith(a.date.isoformat() + "-")]
+        results = check(dirs, hunt, c["profile"], a.date)
+        for name, n in results.items():
+            print(f"{name}: {'clean' if not n else f'{n} to check'}")
+        total = sum(results.values())
+        print(f"CHECK {total} to check in {len(results)} folders")
+        return 1 if total else 0
 
     if not Path(CHROME).exists():
         print(f"jobhunt: Google Chrome not found at {CHROME}; install it to render PDFs", file=sys.stderr)

@@ -1073,6 +1073,22 @@ class TestCheck(unittest.TestCase):
         jh.check([self.app], self.hunt, ["../vault/me.md"], TODAY)
         self.assertIn("Clean:", (self.app / "check.md").read_text(encoding="utf-8"))
 
+    def test_check_cli(self):
+        cfg = self.root / "config.toml"
+        cfg.write_text(f'hunt_dir = "{self.hunt}"\nprofile = ["../vault/me.md"]\n'
+                       "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+        self.cv("<p>Cut costs by 40% at Acme.</p>")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = jh.main(["--config", str(cfg), "check", "--date", "2026-11-01"])
+        self.assertEqual(rc, 1)
+        self.assertTrue(out.getvalue().splitlines()[-1].startswith("CHECK 1 to check in 1 folders"))
+        self.cv("")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(jh.main(["--config", str(cfg), "check", "--date", "2026-11-01"]), 0)
+        self.assertEqual(out.getvalue().splitlines()[-1], "CHECK 0 to check in 1 folders")
+
 
 if __name__ == "__main__":
     unittest.main()
