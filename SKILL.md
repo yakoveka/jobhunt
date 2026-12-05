@@ -1,8 +1,8 @@
 ---
 name: jobs
-description: Job-hunt assistant. `setup` builds your profile, master CV and targeting from your existing CV and a short interview; `daily` applies the user's `inbox.md` notes (applied/rejected/replies) to the pipeline, scores the day's fetched listings against criteria.md, writes a ranked digest and fully drafts the top 3–5 applications (tailored CV, cover letter, fit notes); `weekly` reviews the funnel and market and proposes targeting changes; `draft <url>` drafts one application from any listing; `answers <application>` drafts evidence-backed answers to an application form's questions; `status` summarises the pipeline. Never submits anything.
-when_to_use: User says "/jobs", "/jobs setup|daily|weekly|status", "set up the job hunt", "draft an application for <url>", "score this job", "/jobs answers <company>", "answer these form questions", "what's in my pipeline", "follow-ups due", "process the inbox". The daily/weekly runs are also launched headless by run-daily.sh (launchd).
-argument-hint: "setup | daily | weekly | draft <url> | answers <application> | status"
+description: Job-hunt assistant. `setup` builds your profile, master CV and targeting from your existing CV and a short interview; `daily` applies the user's `inbox.md` notes (applied/rejected/replies) to the pipeline, scores the day's fetched listings against criteria.md, writes a ranked digest and fully drafts the top 3–5 applications (tailored CV, cover letter, fit notes); `weekly` reviews the funnel and market and proposes targeting changes; `draft <url>` drafts one application from any listing; `answers <application>` drafts evidence-backed answers to an application form's questions; `prep <application>` prepares the next interview round; `offer <application>` records an offer, compares it and drafts replies; `status` summarises the pipeline. Never submits anything.
+when_to_use: User says "/jobs", "/jobs setup|daily|weekly|status", "set up the job hunt", "draft an application for <url>", "score this job", "/jobs answers <company>", "answer these form questions", "/jobs prep <company>", "prepare for the interview with X", "/jobs offer <company>", "got an offer from X", "what's in my pipeline", "follow-ups due", "process the inbox". The daily/weekly runs are also launched headless by run-daily.sh (launchd).
+argument-hint: "setup | daily | weekly | draft <url> | answers <application> | prep <application> | offer <application> | status"
 model: opus
 effort: high
 allowed-tools: Read Edit Write Grep Glob WebFetch WebSearch AskUserQuestion Bash(python3 ~/.claude/skills/jobs/jobhunt.py *) Bash(curl -sL *)
@@ -51,7 +51,7 @@ Goal: a working hunt dir whose profile, master CV and criteria are the user's ow
    - `cv.html`: copy `cv-master.html`, then tailor: headline + where-line variant, rewrite Profile for this listing, keep/reorder bullets so the listing's needs come first, drop irrelevant `opt` bullets, reorder Skills. Keep `data-src` attributes. Target 1 page (lead roles: up to 2). Mirror the listing's own terms where they are true.
    - `cover-letter.html`: same `<style>` block as the CV; 180–280 words; follow `voice.md` (context first, concrete evidence, no AI tells); addressed to the company, names the role, ends with availability. No gap statements and no closing question about eligibility or location, even if `voice.md` says otherwise: gaps go in `fit.md` only. Skip only if the listing forbids cover letters (then note it in fit.md).
 4. Don't write pipeline rows anywhere: the `job.md` frontmatter from step 3 is the entry. Never edit `dashboard.md`.
-5. **Follow-ups**: follow criteria.md → **Follow-ups**. Without that section: list ones where `next_action_date` ≤ today, or `sent` with `applied` > 7 days ago. Either way, list `screen`/`interview` ones with `next_action_date` ≤ today or > 5 working days without `updated` changing. For each, draft a 2–4 sentence follow-up message inside the digest.
+5. **Follow-ups**: follow criteria.md → **Follow-ups**. Without that section: list ones where `next_action_date` ≤ today, or `sent` with `applied` > 7 days ago. Either way, list `screen`/`interview` ones with `next_action_date` ≤ today or > 5 working days without `updated` changing. For each, draft a 2–4 sentence follow-up message inside the digest. **Interview prep**: each `screen`/`interview` application whose `next_action_date` falls between today and today + 2 days, and whose `prep.md` has no round for that date, gets one (see **prep**); list it under Do today.
 6. Write `HUNT/daily/<YYYY-MM-DD>.md`:
    ```
    ---
@@ -60,7 +60,7 @@ Goal: a working hunt dir whose profile, master CV and criteria are the user's ow
    ---
    # Jobs — <today>
    **<new> new · <shortlisted> shortlisted · <drafted> drafted · <due> follow-ups due**
-   ## Do today        (numbered: review+send each draft with its link; send each follow-up; answer each `→ ?` inbox line)
+   ## Do today        (numbered: review+send each draft with its link; send each follow-up; read each new prep round; answer each `→ ?` inbox line)
    ## Inbox            (one line per processed inbox entry: what changed, with the folder link; then the lines left with `→ ?`; omit if the inbox was empty)
    ## Drafted          (table: score | company | role | where/pay | folder link)
    ## Next up (≥ threshold, not drafted)   (table, max 10; one line why)
@@ -94,6 +94,26 @@ Draft answers to an application form's questions. Input: the application folder 
 5. Append the final answers to that application's `fit.md` under `## Form answers` with a `### <today>` heading (create the section if missing; never rewrite earlier entries).
 Never fill in or submit the form (hard rule 1).
 
+## prep <application> [round notes]
+Prepare the next interview round. Input: the application folder (or a company name) plus anything known about the round (date and time, type such as recruiter / technical / system design / final, who, the invite text). Missing details: use `next_action` / `next_action_date` from `job.md`; interactively, ask once for what's still unknown.
+1. Read the application's `job.md` (the listing), `fit.md` (requirement → evidence table, Gaps, Notes, Form answers), any earlier `prep.md` rounds, `PROFILE` (Corrections, stories), criteria.md → **Ready answers**, and `voice.md`.
+2. Append to `applications/<dir>/prep.md` (create it with the same frontmatter style; never rewrite earlier rounds) a section `## Round <n>: <YYYY-MM-DD HH:MM> · <type> · <who>`, with:
+   - **Getting ready**: at most 6 checklist lines for this round (what to re-read, what to have open, what to practise).
+   - **Likely questions**: 6–10, chosen for the round type and the listing's requirements. Each maps to a story (S1…) or an evidence row, with a 2-sentence answer outline. A question with no evidence gets `TODO(<what's missing>)`, never an invented answer.
+   - **Gaps they'll probe**: from `fit.md` → Gaps, each with the honest framing.
+   - **Questions to ask them**: 3–5, specific to this company and round.
+   - **Company brief**: 3–5 facts from WebSearch (product, size, funding or ownership, recent news, engineering blog), each with source and date.
+   - **Logistics**: the time in the user's time zone and the interviewer's, the format or link if known, and what to send afterwards.
+3. Evidence only (hard rule 2): the answer outlines use only `PROFILE`, `cv-master.html` and the application's own notes.
+4. If the round's date isn't in `job.md` yet, set `next_action: <type> interview` and `next_action_date: <date>`.
+
+## offer <application>
+Record an offer, compare it, and draft replies. Input: the application (or company) plus the offer as text or a screenshot. Inbox lines that report an offer ("offer from X: €5k gross/month") run this too.
+1. Set `status: offer` (see **Status updates**). In that application's `fit.md`, write or update `## Offer` with only the terms given: base, currency, period, gross or net, contract type, bonus or equity, start date, reply deadline, anything else stated. Write `TODO(ask)` for what's missing; never assume a term.
+2. **Compare**: convert to net per month with criteria.md → **Money** (mark the conversion unverified when criteria.md does); put it against the floor and the target; place it in the listing's posted range (in `job.md`) as low, middle, high or above. If other applications are at `offer`, add a side-by-side table (net/month, contract, start, deadline, open questions).
+3. **Draft replies** under `### Replies`, one each: accept; negotiate (name one number, anchored to the target and to evidence from `PROFILE`, never an invented competing offer); ask for time until a date before the deadline. Follow `voice.md`; 4–8 sentences each.
+4. Never send anything (hard rule 1). Give the user the deadline and the open `TODO(ask)` items.
+
 ## Status updates the user reports ("Acme replied", "rejected by X", "sent Y")
 `status` must be one of the allowed values above; anything else drops the application from Pipeline.base, the dashboard and the follow-ups (the dashboard lists it under "Needs action" as needs fixing). "Applied", "submitted", "mark as applied" and "sent" all mean `status: sent` + `applied: <date>`.
 Edit that application's `job.md` frontmatter: `status`, `updated: <today>`; on `sent` set `applied: <today>` (or the date given) and `next_action` / `next_action_date` per criteria.md → Follow-ups (without that section: `follow up if silent`, applied + 7); on `screen`/`interview`/`offer` also raise `reached`; on `rejected`/`ghosted`/`withdrawn` keep `reached` and remove `next_action*`. A company with no folder gets a stub `applications/<date>-<company>-<role>/job.md` (frontmatter + a short body). Then run `jobhunt.py dashboard` if you can run Bash.
@@ -101,7 +121,7 @@ Edit that application's `job.md` frontmatter: `status`, `updated: <today>`; on `
 ## Inbox (`HUNT/inbox.md`)
 The user writes free-text lines under `## New` during the day ("applied to Acme", "rejected by Globex", "Initech call Thu 15:00"). `daily` processes them first; so does any interactive request to "process the inbox". No `inbox.md` → nothing to do (don't create one).
 1. For each line under `## New`, find the application: match the company in `applications/*/job.md` (several folders for one company → the one the role words match, else the most recent open one). Lines about a company with no folder that report an application or a reply get the stub from **Status updates**.
-2. Apply it as a status update (section above). The date is the one in the line, or the nearest `### YYYY-MM-DD` heading above it; without either, use yesterday in `daily` (the user wrote it the day before) and today interactively. A scheduled call or interview → `screen`/`interview` with `next_action` naming it and `next_action_date` = its date. Anything else useful (a recruiter's name, salary they quoted, feedback) → append to that application's `fit.md` under `## Notes` with the date.
+2. Apply it as a status update (section above). The date is the one in the line, or the nearest `### YYYY-MM-DD` heading above it; without either, use yesterday in `daily` (the user wrote it the day before) and today interactively. A scheduled call or interview → `screen`/`interview` with `next_action` naming it and `next_action_date` = its date. An offer → **offer** steps 1–3. Anything else useful (a recruiter's name, salary they quoted, feedback) → append to that application's `fit.md` under `## Notes` with the date.
 3. Move each handled line from `## New` to the top of `## Processed` as `- <today>: <the line as written> → <what you changed> ([<folder>](applications/<folder>/job.md))`. Never rewrite or drop the user's words.
 4. A line you can't act on (no matching application and not an application/reply, ambiguous company, unclear outcome) stays under `## New` with ` → ? <what you need>` appended (replace an earlier `→ ?` note, don't stack them). Preference changes ("no more gambling companies") are never applied to `criteria.md` or `sources.toml`: move the line to `## Processed` with `→ proposal in digest` and put the concrete diff in the digest's Inbox section.
 
