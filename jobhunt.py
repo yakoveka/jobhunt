@@ -817,7 +817,11 @@ def score_answer(a: dict) -> dict:
         caps["must"] = (49, f"{len(missed)} must-haves not met")
     elif missed:
         caps["must"] = (69, f"must-have not met: {missed[0]}")
-    if a["seniority"].startswith("far-"):
+    # Calibrated 2026-12-05 on past digests: without these two caps, Middle roles and loosely related ones
+    # (old scores 60-62) landed at 77-88 and would have been drafted.
+    if a["role"] <= 1:
+        caps["role"] = (69, f"role {ROLE_LEVELS[a['role']]}")
+    if a["seniority"] not in ("fits", "above"):
         caps["seniority"] = (69, f"seniority {a['seniority']}")
     if a["location"] == "cannot":
         caps["location"] = (49, "location: can't work there")

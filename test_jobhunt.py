@@ -514,6 +514,11 @@ class TestScore(unittest.TestCase):
     def test_thin_listing_caps_60(self):
         self.assertEqual(jh.score_answer(answer(thin=True))["score"], 60)
 
+    def test_loose_role_and_lower_level_cap_69(self):
+        for kw, reason in (({"role": 1}, "role loosely related"), ({"seniority": "below"}, "seniority below")):
+            s = jh.score_answer(answer(**kw))
+            self.assertEqual((s["score"], s["bucket"], s["cap_reason"]), (69, "worth_a_look", reason))
+
     def test_lines_name_each_factor_and_the_cap(self):
         lines = jh.score_answer(answer())["lines"]
         for line, name in zip(lines, ("Requirements ", "Role ", "Location ", "Seniority ", "Pay ")):
