@@ -106,6 +106,7 @@ Set `adzuna_country` and `adzuna_queries` in `sources.toml`; on the free key, ke
 - The first run starts immediately. macOS asks whether **JobHunt** may access your Documents (or Desktop, iCloud) folder: click **Allow**. If you never see the prompt and the log says "Operation not permitted", go to System Settings → Privacy & Security → Files and Folders (or Full Disk Access) and enable JobHunt.
 - A run takes 15–40 minutes. When it's done you get a notification: "Job hunt: N new · D drafted · F follow-ups".
 - If the Mac is asleep at the scheduled time, the run starts when it wakes. It runs at most once a day.
+- The daily run uses Opus at medium effort, the Monday weekly review high. Interactive `/jobs` commands use `effort: high` from `SKILL.md`. The wrapper sets the effort through `CLAUDE_CODE_EFFORT_LEVEL` as well as `--effort`, because the skill's frontmatter overrides `--effort`.
 - The headless run may use Bash only for `python3 ~/.claude/skills/jobs/jobhunt.py …` (scoring, fact check, demand); any other command is denied. A PreToolUse hook that returns `allow` overrides that list, so if yours auto-approves commands (say, anything read-only), make it stand down when `JOBHUNT_HEADLESS` is set: the wrapper sets it for the run, which reads untrusted listings. Afterwards the wrapper recomputes the backlog and re-checks today's drafts; the notification adds "· N claims to check" when the fact check flagged something.
 
 ## Daily routine

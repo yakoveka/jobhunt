@@ -58,17 +58,18 @@ for d in "${(@)DIRS[2,-1]}"; do ADD+=(--add-dir "$d"); done
 # Bash is limited to jobhunt.py (score, check, demand); any other command is denied, since -p can't prompt.
 # JOBHUNT_HEADLESS=1 tells PreToolUse hooks that auto-approve commands (e.g. "read-only" tiers) to stand down:
 # the run reads untrusted listings, so only --allowedTools may decide.
-run_claude() {  # $1 = slash command
-  ( cd "$HUNT" && JOBHUNT_HEADLESS=1 "$CLAUDE" -p "$1" --model opus --effort high --permission-mode acceptEdits \
+# Effort goes in CLAUDE_CODE_EFFORT_LEVEL too: SKILL.md's `effort: high` overrides --effort, but not the env var.
+run_claude() {  # $1 = slash command, $2 = effort
+  ( cd "$HUNT" && JOBHUNT_HEADLESS=1 CLAUDE_CODE_EFFORT_LEVEL="$2" "$CLAUDE" -p "$1" --model opus --effort "$2" --permission-mode acceptEdits \
       --allowedTools "Read Write Edit Glob Grep WebFetch WebSearch Bash(python3 ~/.claude/skills/jobs/jobhunt.py *)" \
       "${ADD[@]}" --name "jobs-${1#/jobs }-$TODAY" )
 }
 
-OUT=$(run_claude "/jobs daily"); RC=$?
+OUT=$(run_claude "/jobs daily" medium); RC=$?
 print -r -- "$OUT"
 [[ $RC -eq 0 ]] || fail "daily run failed (rc $RC), see $LOG"
 if [[ $(date +%u) == 1 ]]; then
-  run_claude "/jobs weekly" || notify "weekly review failed, see $LOG"
+  run_claude "/jobs weekly" high || notify "weekly review failed, see $LOG"
 fi
 
 # Recompute the backlog from whatever answers the run left, and re-check today's drafts.

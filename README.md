@@ -71,7 +71,7 @@ Respect each source's terms: RemoteOK and Remotive ask for attribution if you re
 ## Requirements
 
 - macOS (the scheduler uses launchd; the rest is plain Python and would run elsewhere by hand)
-- [Claude Code](https://claude.com/claude-code) logged in with a plan that covers daily use: one Opus session a day, plus one on Mondays. Check the cost against your plan
+- [Claude Code](https://claude.com/claude-code) logged in with a plan that covers daily use: one Opus session a day at medium effort, plus a high-effort one on Mondays. Check the cost against your plan
 - Python ≥ 3.11 (`brew install python` or `mise use -g python@3.13`; macOS's built-in `python3` is too old)
 - Google Chrome (renders the PDFs)
 - Optional: [Obsidian](https://obsidian.md) for browsing the hunt dir, with the community plugin **Kanban Bases View** for the drag-and-drop board. Plain Markdown works too
