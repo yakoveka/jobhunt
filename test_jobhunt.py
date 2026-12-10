@@ -1556,6 +1556,8 @@ class TestLiveness(unittest.TestCase):
         self.assertEqual(jh.liveness("ashby:beta:j2", "", get), ("closed", "gone from the ashby board"))
         self.assertEqual(jh.liveness("workable:etg:AB12", "", get), ("open", "on the workable board"))
         self.assertEqual(jh.liveness("workable:etg:ZZ99", "", get), ("closed", "gone from the workable board"))
+        empty = FakeGet({"api.ashbyhq.com": {}})
+        self.assertEqual(jh.liveness("ashby:beta:j1", "", empty), ("unknown", "the ashby board lists no jobs"))
 
     def test_page_closure_text_and_guards(self):
         url = "https://himalayas.app/x"
@@ -1570,6 +1572,14 @@ class TestLiveness(unittest.TestCase):
                 self.assertEqual(got[0], want)
                 if "no longer available" in body:
                     self.assertIn("no longer available", got[1])
+
+    def test_hh_page_state_beats_its_string_bundle(self):
+        url = "https://tbilisi.headhunter.ge/vacancy/1"
+        bundle = '<div>{&#34;applicant.discardReason.VACANCY_CLOSED&#34;:&#34;Отказ: вакансия закрыта&#34;}</div>'
+        for flag, want in [("false", ("open", "page state: not archived")), ("true", ("closed", "page state: archived"))]:
+            with self.subTest(flag=flag):
+                body = bundle + f'<template>{{&#34;status&#34;:{{&#34;archived&#34;:{flag},&#34;disabled&#34;:false}}}}</template>'
+                self.assertEqual(jh.liveness("headhunter:1", url, FakeGet({url: body.encode()})), want)
 
     def test_errors_are_unknown_except_404_410(self):
         url = "https://himalayas.app/x"
