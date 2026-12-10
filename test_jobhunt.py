@@ -1281,7 +1281,8 @@ class TestIntros(unittest.TestCase):
     def test_match_company_tiers(self):
         for a, b, want in [("GE HealthCare", "GE Healthcare", "exact"), ("Acme GmbH", "Acme", "exact"),
                            ("Go Daddy", "GoDaddy", "exact"), ("Siemens", "Siemens Software", "strong"),
-                           ("Booking.com B.V.", "Booking", "strong"), ("Epic Systems", "Epic Games", "weak"),
+                           ("Booking.com B.V.", "Booking", "strong"), ("Adyen N.V.", "Adyen", "strong"),
+                           ("Epic Systems", "Epic Games", "weak"),
                            ("Loop", "Loopio", None), ("Acme", "Globex", None)]:
             with self.subTest(a=a, b=b):
                 self.assertEqual(jh.match_company(a, b), want)
@@ -1311,8 +1312,10 @@ class TestIntros(unittest.TestCase):
         app_note(apps, "2026-11-20-acme", company="Acme", status="sent")
         app_note(apps, "2026-11-21-initech", company="Initech", status="rejected")
         rows = [{"company": "Globex", "bucket": "ready"}, {"company": "Acme GmbH", "bucket": "ready"}]
-        targets = jh.intro_targets(apps, {"ats": {"greenhouse": ["umbrella"]}}, rows)
+        app_note(apps, "2026-11-22-wikimedia", company="Wikimedia Foundation", status="sent")
+        targets = jh.intro_targets(apps, {"ats": {"greenhouse": ["umbrella", "wikimedia"]}}, rows)
         self.assertEqual(targets, {"acme": ("Acme", "application: sent"), "globex": ("Globex", "backlog: ready"),
+                                   "wikimediafoundation": ("Wikimedia Foundation", "application: sent"),
                                    "umbrella": ("umbrella", "watchlist: greenhouse")})
 
     def test_join_hides_weak_unless_asked(self):

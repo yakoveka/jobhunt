@@ -1470,14 +1470,15 @@ tags:
 # ---------- warm intros ----------
 # Words that say nothing about which company it is: "Siemens Software" is still Siemens, "Epic Games" is not Epic Systems.
 GENERIC_WORDS = frozenset("""the a an and of for co com io inc llc ltd gmbh ag sa sas bv nv plc oy ab as
-    group holding holdings international global worldwide enterprises ventures partners consulting
+    group holding holdings international global worldwide enterprises ventures partners consulting foundation
     technologies technology tech software systems solutions services labs lab digital""".split())
 
 
 def company_words(name: str) -> set[str]:
-    """Distinctive lowercase words of a company name (legal forms and generic words dropped)."""
+    """Distinctive lowercase words of a company name (legal forms, generic words and single letters dropped:
+    'Adyen N.V.' is {'adyen'})."""
     s = LEGAL_FORMS.sub("", re.sub(r"^\s*ооо\s+", "", name.strip(), flags=re.I)).lower()
-    return {w for w in re.findall(r"[a-z0-9а-яё]+", s) if w not in GENERIC_WORDS}
+    return {w for w in re.findall(r"[a-z0-9а-яё]+", s) if len(w) > 1 and w not in GENERIC_WORDS}
 
 
 def match_company(a: str, b: str) -> str | None:
@@ -1518,12 +1519,13 @@ CLOSED_STATUSES = ("rejected", "withdrawn", "skipped")
 
 def intro_targets(apps: Path, sources: dict, backlog_rows: list[dict]) -> dict[str, tuple[str, str]]:
     """Companies worth a warm intro, keyed by norm_company: (display name, where it is in the hunt).
-    Open applications first, then backlog listings, then the ATS orgs in sources.toml; first one wins."""
+    Open applications first, then backlog listings, then the ATS orgs in sources.toml; the first of any names
+    that match strongly ('Wikimedia Foundation', the org 'wikimedia') wins."""
     targets: dict[str, tuple[str, str]] = {}
 
     def add(name: str, where: str) -> None:
         key = norm_company(name)
-        if key and key not in targets:
+        if key and not any(match_company(name, n) in ("exact", "strong") for n, _ in targets.values()):
             targets[key] = (name, where)
 
     for note in sorted(apps.glob("*/job.md")):
