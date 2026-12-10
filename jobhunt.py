@@ -32,6 +32,7 @@ Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file n
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import email.utils
 import glob
@@ -1460,6 +1461,52 @@ tags:
         lines += [f"- {clean(value)} ({n} CVs)" for value, n in sorted(extra.items(), key=lambda kv: -kv[1])[:15]]
         parts.append("\n".join(lines) + "\n")
     return "\n".join(parts)
+
+
+# ---------- warm intros ----------
+# Words that say nothing about which company it is: "Siemens Software" is still Siemens, "Epic Games" is not Epic Systems.
+GENERIC_WORDS = frozenset("""the a an and of for co com io inc llc ltd gmbh ag sa sas bv nv plc oy ab as
+    group holding holdings international global worldwide enterprises ventures partners consulting
+    technologies technology tech software systems solutions services labs lab digital""".split())
+
+
+def company_words(name: str) -> set[str]:
+    """Distinctive lowercase words of a company name (legal forms and generic words dropped)."""
+    s = LEGAL_FORMS.sub("", re.sub(r"^\s*ооо\s+", "", name.strip(), flags=re.I)).lower()
+    return {w for w in re.findall(r"[a-z0-9а-яё]+", s) if w not in GENERIC_WORDS}
+
+
+def match_company(a: str, b: str) -> str | None:
+    """'exact' (same normalised name), 'strong' (same distinctive words), 'weak' (some shared) or None.
+    No substring matching: 'Loop' never matches 'Loopio'."""
+    if norm_company(a) and norm_company(a) == norm_company(b):
+        return "exact"
+    wa, wb = company_words(a), company_words(b)
+    shared = wa & wb
+    if not shared:
+        return None
+    return "strong" if wa == wb and any(len(w) >= 3 for w in shared) else "weak"
+
+
+def read_connections(path: Path) -> list[dict]:
+    """People in a LinkedIn Connections.csv export: name, company, position, url. The export opens with a
+    free-text Notes preamble, so the header row is found by content. The email column is never read."""
+    rows = list(csv.reader(path.read_text(encoding="utf-8-sig").splitlines()))
+    for i, row in enumerate(rows):
+        cells = [c.strip().lower() for c in row]
+        if "first name" in cells and "company" in cells:
+            col = {name: cells.index(name) for name in ("first name", "last name", "url", "company", "position")
+                   if name in cells}
+            break
+    else:
+        raise ValueError(f"{path}: no header row with 'First Name' and 'Company'")
+    cell = lambda r, k: r[col[k]].strip() if k in col and col[k] < len(r) else ""  # noqa: E731
+    out = []
+    for r in rows[i + 1:]:
+        if cell(r, "company"):
+            out.append({"name": f"{cell(r, 'first name')} {cell(r, 'last name')}".strip(),
+                        "company": cell(r, "company"), "position": cell(r, "position"), "url": cell(r, "url")})
+    return out
 
 
 # ---------- dashboard ----------

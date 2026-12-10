@@ -1261,6 +1261,43 @@ class TestDemand(unittest.TestCase):
         self.assertEqual([r["skill"] for r in rows], ["B", "A"])
 
 
+class TestIntros(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_match_company_tiers(self):
+        for a, b, want in [("GE HealthCare", "GE Healthcare", "exact"), ("Acme GmbH", "Acme", "exact"),
+                           ("Go Daddy", "GoDaddy", "exact"), ("Siemens", "Siemens Software", "strong"),
+                           ("Booking.com B.V.", "Booking", "strong"), ("Epic Systems", "Epic Games", "weak"),
+                           ("Loop", "Loopio", None), ("Acme", "Globex", None)]:
+            with self.subTest(a=a, b=b):
+                self.assertEqual(jh.match_company(a, b), want)
+
+    def test_read_connections_skips_preamble_and_email(self):
+        csv_path = self.root / "Connections.csv"
+        csv_path.write_text(
+            "Notes:\n"
+            '"When exporting your connection data, you may notice that some of the email addresses are missing, so ..."\n'
+            "\n"
+            "First Name,Last Name,URL,Email Address,Company,Position,Connected On\n"
+            "Jane,Doe,https://www.linkedin.com/in/jane,jane@x.io,Acme GmbH,Engineering Manager,01 Dec 2026\n"
+            "Bob,Roe,https://www.linkedin.com/in/bob,,,Founder,02 Dec 2026\n", encoding="utf-8")
+        people = jh.read_connections(csv_path)
+        self.assertEqual(people, [{"name": "Jane Doe", "company": "Acme GmbH", "position": "Engineering Manager",
+                                   "url": "https://www.linkedin.com/in/jane"}])
+        self.assertFalse(any("jane@x.io" in v for p in people for v in p.values()))
+
+    def test_read_connections_without_header_raises(self):
+        csv_path = self.root / "bad.csv"
+        csv_path.write_text("a,b\n1,2\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "First Name"):
+            jh.read_connections(csv_path)
+
+
 class TestSecrets(unittest.TestCase):
     def test_secret_env_first(self):
         def boom(*a, **kw):
