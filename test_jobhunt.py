@@ -1297,6 +1297,40 @@ class TestIntros(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "First Name"):
             jh.read_connections(csv_path)
 
+    def test_intro_targets_order_and_closed(self):
+        apps = self.root / "applications"
+        app_note(apps, "2026-11-20-acme", company="Acme", status="sent")
+        app_note(apps, "2026-11-21-initech", company="Initech", status="rejected")
+        rows = [{"company": "Globex", "bucket": "ready"}, {"company": "Acme GmbH", "bucket": "ready"}]
+        targets = jh.intro_targets(apps, {"ats": {"greenhouse": ["umbrella"]}}, rows)
+        self.assertEqual(targets, {"acme": ("Acme", "application: sent"), "globex": ("Globex", "backlog: ready"),
+                                   "umbrella": ("umbrella", "watchlist: greenhouse")})
+
+    def test_join_hides_weak_unless_asked(self):
+        people = [{"name": "Jane Doe", "company": "Epic Games", "position": "", "url": "u1"},
+                  {"name": "Ann Lee", "company": "Acme GmbH", "position": "CTO", "url": "u2"}]
+        targets = {"epicsystems": ("Epic Systems", "backlog: ready"), "acme": ("Acme", "application: sent")}
+        rows = jh.join_intros(people, targets)
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r["name"], r["tier"], r["company"], r["company_seen"]),
+                         ("Ann Lee", "exact", "Acme", "Acme GmbH"))
+        asked = jh.join_intros(people, targets, weak=True)
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(asked[0]["company"], "Acme")
+
+    def test_render_intros_lists_contacts_and_search_links(self):
+        people = [{"name": "Ann Lee", "company": "Acme GmbH", "position": "CTO", "url": "u2"}]
+        targets = {"epicsystems": ("Epic Systems", "backlog: ready"), "acme": ("Acme", "application: sent")}
+        rows = jh.join_intros(people, targets)
+        md = jh.render_intros(rows, targets, 2, TODAY)
+        self.assertIn("## Acme · application: sent", md)
+        self.assertIn('Ann Lee, CTO · works at "Acme GmbH" (exact)', md)
+        self.assertIn("## No first-degree contact", md)
+        self.assertIn("Epic Systems · backlog: ready", md)
+        self.assertIn("keywords=Epic%20Systems&network=%5B%22S%22%5D", md)
+        self.assertNotIn("watchlist", md.split("## No first-degree contact", 1)[1])
+
 
 class TestSecrets(unittest.TestCase):
     def test_secret_env_first(self):
