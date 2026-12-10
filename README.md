@@ -31,7 +31,7 @@ flowchart LR
   C -. Mondays .-> W[jobhunt.py demand + market/week.md: funnel review + targeting proposals]
 ```
 
-- `jobhunt.py`: stdlib-only Python. It fetches, prefilters (including companies you applied to in the last 60 days), dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, finds people you know at target companies, renders PDFs and builds the dashboard. It never judges fit.
+- `jobhunt.py`: stdlib-only Python. It fetches, prefilters (including companies you applied to in the last 60 days), dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, finds people you know at target companies, checks listings are still open and looks employers up in the Dutch sponsor register, renders PDFs and builds the dashboard. It never judges fit.
 - `SKILL.md`: the `/jobs` Claude Code skill that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `prep <application>`, `debrief <application>`, `contact <application>`, `offer <application>`, `gaps`, `status`).
 - `run-daily.sh` + `install.sh`: the daily schedule (launchd).
 - `templates/`: what your hunt dir starts from, filled with an example persona.
@@ -64,6 +64,8 @@ After a screen is booked, `/jobs prep <company>` adds a round to `prep.md`: like
 
 Referrals beat cold applications. Export your LinkedIn connections (SETUP.md → LinkedIn connections) and `jobhunt.py intros` lists the people you know at your open applications, backlog listings and watched companies in `market/intros.md`. The daily run writes a referral ask into the fit notes of each draft where you know someone, and `/jobs contact <company>` drafts a short note to them (or to a hiring manager or recruiter it finds) for you to send.
 
+Listings close. Before drafting one from the backlog, the daily run checks it's still open (`jobhunt.py live`: the company's ATS API, or the page itself) and drops the closed ones. If you need a Dutch work visa, `jobhunt.py sponsor <company>` looks the employer up in the IND register of recognised sponsors and the fit notes say what it found; a company that isn't found may hire under another legal name, so that's a question to ask, not a reason to skip.
+
 ## Sources
 
 RemoteOK, Himalayas, We Work Remotely, Remotive, Working Nomads, Jobicy, Hacker News "Who is hiring", Habr Career (Russian-speaking market), headhunter.ge and the other hh.ru-family sites (one country's on-site and remote listings; read from the state the pages embed, because the anonymous hh API answers 403), getmatch.ru (any filtered search, e.g. relocation abroad), Y Combinator companies' job posts (Hacker News jobs API), Adzuna (one country's job search; needs a free API key kept in the macOS Keychain, see SETUP.md), and the public Greenhouse / Ashby / Lever / Workable job feeds of any companies you list. All of them except Adzuna start on in `sources.toml`; set one to `false` or `[]` to turn it off. The same job found on two sources is shown once: matching ignores legal forms ("GmbH", "Inc."), gender tags ("(m/w/d)") and tracking parameters in the apply link, but keeps different cities and levels apart. LinkedIn isn't included: its terms forbid scraping. To add a source, write a `src_*` function in `jobhunt.py`, with a test.
@@ -86,7 +88,7 @@ See **[SETUP.md](SETUP.md)**. In short: clone the repo, link it as a Claude Code
 
 - Your profile, CVs and applications stay on your machine, in your hunt dir. Fetch state goes to `~/.local/state/jobhunt/`. Config goes to `~/.config/jobhunt/config.toml`.
 - Content is sent to Anthropic only through Claude Code, the same as any session you run.
-- Fetching sends plain GET requests to public job APIs. No accounts, no cookies.
+- Fetching sends plain GET requests to public job APIs, job pages (to check a listing is still open) and the IND sponsor register. No accounts, no cookies.
 
 ## Development
 
