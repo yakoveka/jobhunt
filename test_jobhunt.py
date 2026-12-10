@@ -1607,5 +1607,57 @@ class TestLiveness(unittest.TestCase):
             self.assertEqual(jh.load_scored(state)[0]["greenhouse:acme:1"]["dismissed"], dt.date(2026, 12, 2))
 
 
+IND_PAGE = """<table><thead><tr><th scope="col">Organisation</th>
+<th scope="col">KVK (Chamber of Commerce) number</th></tr></thead><tbody>
+<tr><th scope="row">Adyen N.V.</th><td>34259528</td></tr>
+<tr><th scope="row">Adyen Netherlands B.V.</th><td>34156015</td></tr>
+<tr><th scope="row">Booking.com B.V.</th><td>31047344</td></tr>
+<tr><th scope="row">Booking Experts B.V.</th><td>11111111</td></tr>
+<tr><th scope="row">A&amp;S System Integrators B.V.</th><td>22222222</td></tr>
+</tbody></table><p>The overview was last updated on 1 December 2026.</p>"""
+
+
+class TestSponsor(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_parse_register_rows_and_date(self):
+        rows, updated = jh.parse_ind_register(IND_PAGE)
+        self.assertEqual(len(rows), 5)
+        self.assertIn(("A&S System Integrators B.V.", "22222222"), rows)
+        self.assertEqual(updated, "1 December 2026")
+
+    def test_verdicts(self):
+        register, _ = jh.parse_ind_register(IND_PAGE)
+        verdict, matches = jh.sponsor_verdict("Adyen", register)
+        self.assertEqual(verdict, "listed")
+        self.assertIn("Adyen N.V. (KvK 34259528)", matches)
+        # "Adyen Netherlands B.V." adds a distinctive word the query lacks: weak, so not a listed match.
+        self.assertEqual(jh.sponsor_verdict("Adyen Netherlands", register),
+                         ("listed", ["Adyen Netherlands B.V. (KvK 34156015)"]))
+        self.assertEqual(jh.sponsor_verdict("Booking.com", register), ("listed", ["Booking.com B.V. (KvK 31047344)"]))
+        self.assertEqual(jh.sponsor_verdict("Booking Rooms", register),
+                         ("check", ["Booking.com B.V. (KvK 31047344)", "Booking Experts B.V. (KvK 11111111)"]))
+        self.assertEqual(jh.sponsor_verdict("Polarsteps", register), ("not found", []))
+
+    def test_cache_used_until_31_days_then_refetched(self):
+        get = FakeGet({"ind.nl": IND_PAGE.encode()})
+        rows, updated = jh.load_ind_register(self.state, dt.date(2026, 12, 1), get)
+        self.assertEqual((len(rows), updated), (5, "1 December 2026"))
+        self.assertTrue((self.state / "sponsor" / "nl-ind.tsv").exists())
+        self.assertEqual(len(get.calls), 1)
+        jh.load_ind_register(self.state, dt.date(2026, 12, 20), get)
+        self.assertEqual(len(get.calls), 1)
+        jh.load_ind_register(self.state, dt.date(2027, 1, 5), get)
+        self.assertEqual(len(get.calls), 2)
+        with self.assertRaisesRegex(ValueError, "layout changed"):
+            jh.load_ind_register(Path(self.tmp.name) / "empty", dt.date(2027, 2, 1),
+                                 FakeGet({"ind.nl": b"<html>moved</html>"}))
+
+
 if __name__ == "__main__":
     unittest.main()
