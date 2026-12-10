@@ -1598,6 +1598,7 @@ CLOSED_TEXT = re.compile(
     r"|(?:job|position|role|posting|vacancy|opening) (?:is|has been) (?:now )?(?:closed|filled|expired)\b(?!-)"
     r"|(?:job|position|role|posting|vacancy) (?:has )?expired\b"
     r"|вакансия (?:закрыта|в архиве)", re.I)
+HH_ARCHIVED = re.compile(r'"status":\{"archived":(true|false)')
 
 
 def liveness(jid: str, url: str, get: Get) -> tuple[str, str]:
@@ -1611,20 +1612,24 @@ def liveness(jid: str, url: str, get: Get) -> tuple[str, str]:
                    else f"https://api.lever.co/v0/postings/{q(org)}/{q(job)}")
             get(api)
             return "open", f"{source} API lists it"
-        if source == "ashby" and job:
-            ids = {r.get("id") for r in get_json(get, f"https://api.ashbyhq.com/posting-api/job-board/{q(org)}").get("jobs", [])}
-            return ("open", "on the ashby board") if job in ids else ("closed", "gone from the ashby board")
-        if source == "workable" and job:
-            codes = {r.get("shortcode") for r in get_json(get, f"https://apply.workable.com/api/v1/widget/accounts/{q(org)}").get("jobs", [])}
-            return ("open", "on the workable board") if job in codes else ("closed", "gone from the workable board")
-        page = text(get(url).decode("utf-8", "replace"), None)
+        if source in ("ashby", "workable") and job:
+            board, key = (("https://api.ashbyhq.com/posting-api/job-board/", "id") if source == "ashby"
+                          else ("https://apply.workable.com/api/v1/widget/accounts/", "shortcode"))
+            ids = {r.get(key) for r in get_json(get, board + q(org)).get("jobs", [])}
+            if not ids:   # an empty board is more likely an outage or a moved board than every job closing at once
+                return "unknown", f"the {source} board lists no jobs"
+            return ("open", f"on the {source} board") if job in ids else ("closed", f"gone from the {source} board")
+        markup = get(url).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         if e.code in (404, 410):
             return "closed", f"HTTP {e.code}"
         return "unknown", f"HTTP {e.code}"
     except Exception as e:  # noqa: BLE001 — network trouble is never evidence of a closed listing
         return "unknown", f"{type(e).__name__}: {e}"
-    if m := CLOSED_TEXT.search(page):
+    # hh-family pages embed the vacancy's state, and a UI string bundle that contains "вакансия закрыта" on every page.
+    if m := HH_ARCHIVED.search(html.unescape(markup)):
+        return ("closed", "page state: archived") if m[1] == "true" else ("open", "page state: not archived")
+    if m := CLOSED_TEXT.search(text(markup, None)):
         return "closed", f'page says "{m[0]}"'
     return "unknown", "page answered, no closure text"
 
