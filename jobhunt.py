@@ -1581,6 +1581,45 @@ def render_intros(rows: list[dict], targets: dict[str, tuple[str, str]], people:
     return "\n".join(lines) + "\n"
 
 
+# ---------- liveness ----------
+# Closure sentences only. Guards keep live copy out: "no longer open to relocation", "accepting applications from agencies",
+# "closed-loop control".
+CLOSED_TEXT = re.compile(
+    r"no longer (?:accepting applications|available|open)\b(?! (?:to|from|via|by)\b)"
+    r"|(?:job|position|role|posting|vacancy|opening) (?:is|has been) (?:now )?(?:closed|filled|expired)\b(?!-)"
+    r"|(?:job|position|role|posting|vacancy) (?:has )?expired\b"
+    r"|вакансия (?:закрыта|в архиве)", re.I)
+
+
+def liveness(jid: str, url: str, get: Get) -> tuple[str, str]:
+    """('open' | 'closed' | 'unknown', reason) for one listing. ATS listings ask the ATS API; others read the page."""
+    source, _, native = jid.partition(":")
+    org, _, job = native.partition(":")
+    q = lambda s: urllib.parse.quote(s, safe="")  # noqa: E731
+    try:
+        if source in ("greenhouse", "lever") and job:
+            api = (f"https://boards-api.greenhouse.io/v1/boards/{q(org)}/jobs/{q(job)}" if source == "greenhouse"
+                   else f"https://api.lever.co/v0/postings/{q(org)}/{q(job)}")
+            get(api)
+            return "open", f"{source} API lists it"
+        if source == "ashby" and job:
+            ids = {r.get("id") for r in get_json(get, f"https://api.ashbyhq.com/posting-api/job-board/{q(org)}").get("jobs", [])}
+            return ("open", "on the ashby board") if job in ids else ("closed", "gone from the ashby board")
+        if source == "workable" and job:
+            codes = {r.get("shortcode") for r in get_json(get, f"https://apply.workable.com/api/v1/widget/accounts/{q(org)}").get("jobs", [])}
+            return ("open", "on the workable board") if job in codes else ("closed", "gone from the workable board")
+        page = text(get(url).decode("utf-8", "replace"), None)
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return "closed", f"HTTP {e.code}"
+        return "unknown", f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001 — network trouble is never evidence of a closed listing
+        return "unknown", f"{type(e).__name__}: {e}"
+    if m := CLOSED_TEXT.search(page):
+        return "closed", f'page says "{m[0]}"'
+    return "unknown", "page answered, no closure text"
+
+
 # ---------- dashboard ----------
 # Source of truth: frontmatter of applications/*/job.md (status, applied, reached, next_action_date…).
 # Pipeline.base gives the live views; this writes the infographic panels Bases can't draw.
