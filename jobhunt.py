@@ -34,6 +34,10 @@
       listings, else the page (404/410 or an explicit closure sentence). Prints "status<TAB>reason<TAB>id" and a
       LIVE summary; ambiguous answers are "unknown", never "closed". --dismiss takes closed scored listings off the
       backlog (a dismissal line in <state>/scored/<date>.jsonl).
+  jobhunt.py sponsor COMPANY … [--state D] [--date YYYY-MM-DD]
+      Look companies up in the Dutch IND public register of recognised sponsors (cached in <state>/sponsor/,
+      re-fetched monthly). Prints "company<TAB>listed|check|not found<TAB>matches". Advisory: a company that isn't
+      found may hire under another legal name, so "not found" is unconfirmed, never a no.
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
 Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file never judges fit: `score` only adds up the agent's answers.
@@ -2009,6 +2013,10 @@ def main(argv=None) -> int:
     l.add_argument("--state", type=Path, default=DEFAULT_STATE)
     l.add_argument("--dismiss", action="store_true")
     l.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    sp = sub.add_parser("sponsor")
+    sp.add_argument("companies", nargs="+")
+    sp.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    sp.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -2114,6 +2122,15 @@ def main(argv=None) -> int:
                 f.writelines(json.dumps(d, ensure_ascii=False) + "\n" for d in dismissals)
         print(f"LIVE {counts['open']} open · {counts['closed']} closed · {counts['unknown']} unknown"
               + (f" · {len(dismissals)} dismissed" if dismissals else ""))
+        return 0
+
+    if a.cmd == "sponsor":
+        register, updated = load_ind_register(a.state, a.date, http_get)
+        for company in a.companies:
+            verdict, matches = sponsor_verdict(company, register)
+            note = "; ".join(matches) if matches else "unconfirmed: it may hire under another legal name"
+            print(f"{company}\t{verdict}\t{note}")
+        print(f"SPONSOR IND register updated {updated}, {len(register)} sponsors")
         return 0
 
     if a.cmd == "check":
