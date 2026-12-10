@@ -25,6 +25,10 @@
   jobhunt.py demand [--state D] [--apps D] [--out F] [--days N] [--date YYYY-MM-DD]
       Write <hunt_dir>/market/demand.md: skills asked for in the last N days of scored listings (met / partly /
       missing) and how often each cv-master.html bullet is used in tailored CVs.
+  jobhunt.py intros [--csv F] [--state D] [--apps D] [--out F] [--weak] [--date YYYY-MM-DD]
+      Join your LinkedIn Connections.csv export (config linkedin_connections, or --csv) against open applications,
+      the backlog and the ATS orgs in sources.toml. Writes <hunt_dir>/market/intros.md and prints one TSV row per
+      contact. Weak name matches only with --weak. Never fetches anything.
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
 Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file never judges fit: `score` only adds up the agent's answers.
@@ -1804,8 +1808,8 @@ class ConfigError(Exception):
 
 
 def load_config(path: Path) -> dict:
-    """Read and validate the config: {hunt_dir: Path, profile: [glob], goal: {start, deadline, per_week}}.
-    Profile globs are relative to hunt_dir."""
+    """Read and validate the config: {hunt_dir: Path, profile: [glob], goal: {start, deadline, per_week},
+    linkedin_connections: Path | None}. Profile globs are relative to hunt_dir."""
     if not path.exists():
         raise ConfigError(f"config {path} not found: run `/jobs setup` or `jobhunt.py init <hunt_dir>`")
     try:
@@ -1823,8 +1827,12 @@ def load_config(path: Path) -> dict:
     for key, kind in (("start", dt.date), ("deadline", dt.date), ("per_week", int)):
         if not isinstance(goal.get(key), kind) or isinstance(goal.get(key), (dt.datetime, bool)):
             raise ConfigError(f"{path}: goal.{key} must be {'a date like 2026-12-31' if kind is dt.date else 'an integer'}")
+    linkedin = raw.get("linkedin_connections")
+    if linkedin is not None and not isinstance(linkedin, str):
+        raise ConfigError(f"{path}: linkedin_connections must be a path string")
     return {"hunt_dir": Path(raw["hunt_dir"]).expanduser(), "profile": profile,
-            "goal": {k: goal[k] for k in ("start", "deadline", "per_week")}}
+            "goal": {k: goal[k] for k in ("start", "deadline", "per_week")},
+            "linkedin_connections": Path(linkedin).expanduser() if linkedin else None}
 
 
 def where(c: dict) -> list[Path]:
@@ -1899,6 +1907,13 @@ def main(argv=None) -> int:
     m.add_argument("--out", type=Path, help="default: <hunt_dir>/market/demand.md")
     m.add_argument("--days", type=int, default=90)
     m.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    n = sub.add_parser("intros")
+    n.add_argument("--csv", type=Path, help="LinkedIn Connections.csv export; default: config linkedin_connections")
+    n.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    n.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
+    n.add_argument("--out", type=Path, help="default: <hunt_dir>/market/intros.md")
+    n.add_argument("--weak", action="store_true")
+    n.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -1957,6 +1972,27 @@ def main(argv=None) -> int:
             print("\t".join(clean(r[k]) for k in cols))
         print(f"wrote {out}", file=sys.stderr)
         return 1 if any(Path(p.split(":")[0]).stem == a.date.isoformat() for p in problems) else 0
+
+    if a.cmd == "intros":
+        csv_path = a.csv or c["linkedin_connections"]
+        if not csv_path:
+            print("jobhunt: no LinkedIn export: set linkedin_connections in the config or pass --csv", file=sys.stderr)
+            return 1
+        people = read_connections(csv_path)
+        records, _ = load_scored(a.state)
+        apps = a.apps or hunt / "applications"
+        rows_b, _ = backlog(records, apps, a.date)
+        sources_file = hunt / "sources.toml"
+        sources = tomllib.loads(sources_file.read_text(encoding="utf-8")) if sources_file.exists() else {}
+        targets = intro_targets(apps, sources, rows_b)
+        rows = join_intros(people, targets, a.weak)
+        out = a.out or hunt / "market" / "intros.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(render_intros(rows, targets, len(people), a.date), encoding="utf-8")
+        for r in rows:
+            print("\t".join((r["company"], r["where"], r["tier"], r["name"], r["position"], r["url"])))
+        print(f"INTROS {len(rows)} contacts at {len({norm_company(r['company']) for r in rows})} companies → {out}")
+        return 0
 
     if a.cmd == "check":
         apps = a.apps or hunt / "applications"

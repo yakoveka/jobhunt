@@ -970,6 +970,15 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(c["hunt_dir"], Path.home() / "hunt")
         self.assertEqual(c["profile"], ["profile/*.md"])
 
+    def test_linkedin_connections_optional_and_expanded(self):
+        base = 'hunt_dir = "/x"\n'
+        goal = "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 5\n"
+        self.assertIsNone(jh.load_config(self.write(base + goal))["linkedin_connections"])
+        c = jh.load_config(self.write(base + 'linkedin_connections = "~/c.csv"\n' + goal))
+        self.assertEqual(c["linkedin_connections"], Path.home() / "c.csv")
+        with self.assertRaisesRegex(jh.ConfigError, "linkedin_connections"):
+            jh.load_config(self.write(base + "linkedin_connections = 3\n" + goal))
+
     def test_invalid_config_names_the_problem(self):
         with self.assertRaisesRegex(jh.ConfigError, "not found.*jobs setup"):
             jh.load_config(self.root / "missing.toml")
@@ -1330,6 +1339,30 @@ class TestIntros(unittest.TestCase):
         self.assertIn("Epic Systems · backlog: ready", md)
         self.assertIn("keywords=Epic%20Systems&network=%5B%22S%22%5D", md)
         self.assertNotIn("watchlist", md.split("## No first-degree contact", 1)[1])
+
+    def test_intros_cli(self):
+        hunt, state = self.root / "hunt", self.root / "state"
+        hunt.mkdir()
+        state.mkdir()
+        app_note(hunt / "applications", "2026-11-20-acme-x", company="Acme", status="sent")
+        (hunt / "sources.toml").write_text('[ats]\ngreenhouse = ["globex"]\n', encoding="utf-8")
+        csv_path = self.root / "Connections.csv"
+        csv_path.write_text("First Name,Last Name,URL,Email Address,Company,Position,Connected On\n"
+                            "Ann,Lee,u2,,Acme Inc,CTO,x\n"
+                            "Jo,Ko,u3,,Globex,Recruiter,x\n", encoding="utf-8")
+        cfg = self.root / "config.toml"
+        cfg.write_text(f'hunt_dir = "{hunt}"\n'
+                       "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = jh.main(["--config", str(cfg), "intros", "--csv", str(csv_path), "--state", str(state),
+                          "--date", "2026-12-01"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.getvalue().splitlines()[-1].startswith("INTROS 2 contacts at 2 companies"))
+        self.assertIn("Ann Lee, CTO", (hunt / "market" / "intros.md").read_text(encoding="utf-8"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = jh.main(["--config", str(cfg), "intros", "--state", str(state), "--date", "2026-12-01"])
+        self.assertEqual(rc, 1)
 
 
 class TestSecrets(unittest.TestCase):
