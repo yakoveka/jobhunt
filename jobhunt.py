@@ -29,6 +29,11 @@
       Join your LinkedIn Connections.csv export (config linkedin_connections, or --csv) against open applications,
       the backlog and the ATS orgs in sources.toml. Writes <hunt_dir>/market/intros.md and prints one TSV row per
       contact. Weak name matches only with --weak. Never fetches anything.
+  jobhunt.py live ID|URL … [--state D] [--dismiss] [--date YYYY-MM-DD]
+      Check that scored listings (or raw URLs) are still open: the ATS API for Greenhouse/Lever/Ashby/Workable
+      listings, else the page (404/410 or an explicit closure sentence). Prints "status<TAB>reason<TAB>id" and a
+      LIVE summary; ambiguous answers are "unknown", never "closed". --dismiss takes closed scored listings off the
+      backlog (a dismissal line in <state>/scored/<date>.jsonl).
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
 Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file never judges fit: `score` only adds up the agent's answers.
@@ -1955,6 +1960,11 @@ def main(argv=None) -> int:
     n.add_argument("--out", type=Path, help="default: <hunt_dir>/market/intros.md")
     n.add_argument("--weak", action="store_true")
     n.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    l = sub.add_parser("live")
+    l.add_argument("items", nargs="+")
+    l.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    l.add_argument("--dismiss", action="store_true")
+    l.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -2033,6 +2043,33 @@ def main(argv=None) -> int:
         for r in rows:
             print("\t".join((r["company"], r["where"], r["tier"], r["name"], r["position"], r["url"])))
         print(f"INTROS {len(rows)} contacts at {len({norm_company(r['company']) for r in rows})} companies → {out}")
+        return 0
+
+    if a.cmd == "live":
+        records, _ = load_scored(a.state)
+        counts = {"open": 0, "closed": 0, "unknown": 0}
+        dismissals = []
+        for item in a.items:
+            if item in records:
+                jid, url = item, records[item]["answer"]["url"]
+            elif item.startswith(("http://", "https://")):
+                jid, url = "url:" + item.split("?")[0].rstrip("/"), item
+            else:
+                print(f"unknown\tnot a scored id or URL\t{item}")
+                counts["unknown"] += 1
+                continue
+            status, reason = liveness(jid, url, http_get)
+            counts[status] += 1
+            print(f"{status}\t{reason}\t{jid}")
+            if status == "closed" and a.dismiss and jid in records:
+                dismissals.append({"id": jid, "dismissed": a.date.isoformat(), "reason": f"closed: {reason}"})
+        if dismissals:
+            path = a.state / "scored" / f"{a.date.isoformat()}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.writelines(json.dumps(d, ensure_ascii=False) + "\n" for d in dismissals)
+        print(f"LIVE {counts['open']} open · {counts['closed']} closed · {counts['unknown']} unknown"
+              + (f" · {len(dismissals)} dismissed" if dismissals else ""))
         return 0
 
     if a.cmd == "check":

@@ -1581,6 +1581,31 @@ class TestLiveness(unittest.TestCase):
         self.assertEqual(got[0], "unknown")
         self.assertIn("slow", got[1])
 
+    def test_live_cli_dismisses_closed_scored_listing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, hunt, cfg = root / "state", root / "hunt", root / "config.toml"
+            hunt.mkdir()
+            write_scored(state, "2026-12-01", [answer(id="greenhouse:acme:1",
+                                                      url="https://boards.greenhouse.io/acme/jobs/1")])
+            cfg.write_text(f'hunt_dir = "{hunt}"\n'
+                           "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+            gone = urllib.error.HTTPError("u", 404, "x", {}, None)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    unittest.mock.patch.object(jh, "http_get", FakeGet({"boards-api.greenhouse.io": gone})):
+                rc = jh.main(["--config", str(cfg), "live", "greenhouse:acme:1", "nonsense",
+                              "--state", str(state), "--dismiss", "--date", "2026-12-02"])
+            lines = out.getvalue().splitlines()
+            self.assertEqual(rc, 0)
+            self.assertIn("closed\tHTTP 404\tgreenhouse:acme:1", lines)
+            self.assertIn("unknown\tnot a scored id or URL\tnonsense", lines)
+            self.assertEqual(lines[-1], "LIVE 0 open · 1 closed · 1 unknown · 1 dismissed")
+            self.assertEqual(json.loads((state / "scored" / "2026-12-02.jsonl").read_text(encoding="utf-8")),
+                             {"id": "greenhouse:acme:1", "dismissed": "2026-12-02",
+                              "reason": "closed: HTTP 404"})
+            self.assertEqual(jh.load_scored(state)[0]["greenhouse:acme:1"]["dismissed"], dt.date(2026, 12, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
