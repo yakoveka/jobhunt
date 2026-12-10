@@ -1658,6 +1658,23 @@ class TestSponsor(unittest.TestCase):
             jh.load_ind_register(Path(self.tmp.name) / "empty", dt.date(2027, 2, 1),
                                  FakeGet({"ind.nl": b"<html>moved</html>"}))
 
+    def test_sponsor_cli(self):
+        hunt = Path(self.tmp.name) / "hunt"
+        hunt.mkdir()
+        cfg = Path(self.tmp.name) / "config.toml"
+        cfg.write_text(f'hunt_dir = "{hunt}"\n'
+                       "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                unittest.mock.patch.object(jh, "http_get", lambda url: IND_PAGE.encode()):
+            rc = jh.main(["--config", str(cfg), "sponsor", "Adyen", "Polarsteps",
+                          "--state", str(self.state), "--date", "2026-12-11"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(line.startswith("Adyen\tlisted\t") for line in lines), lines)
+        self.assertIn("Polarsteps\tnot found\tunconfirmed: it may hire under another legal name", lines)
+        self.assertEqual(lines[-1], "SPONSOR IND register updated 1 December 2026, 5 sponsors")
+
 
 if __name__ == "__main__":
     unittest.main()
