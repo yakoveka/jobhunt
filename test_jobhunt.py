@@ -1535,5 +1535,52 @@ class TestYC(unittest.TestCase):
         self.assertEqual(jh.reject_reason({**j, "title": "Product Designer"}, CFG, TODAY), "title")
 
 
+class TestLiveness(unittest.TestCase):
+    def test_greenhouse_200_open_404_closed(self):
+        jid, url = "greenhouse:acme:123", "https://boards.greenhouse.io/acme/jobs/123"
+        api = "boards-api.greenhouse.io/v1/boards/acme/jobs/123"
+        self.assertEqual(jh.liveness(jid, url, FakeGet({api: b"{}"})), ("open", "greenhouse API lists it"))
+        gone = urllib.error.HTTPError(url, 404, "x", {}, None)
+        self.assertEqual(jh.liveness(jid, url, FakeGet({api: gone})), ("closed", "HTTP 404"))
+
+    def test_lever_uses_per_job_api(self):
+        get = FakeGet({"api.lever.co/v0/postings/gamma/abc-1": b"{}"})
+        self.assertEqual(jh.liveness("lever:gamma:abc-1", "https://jobs.lever.co/gamma/abc-1", get),
+                         ("open", "lever API lists it"))
+        self.assertEqual(get.calls, ["https://api.lever.co/v0/postings/gamma/abc-1"])
+
+    def test_ashby_and_workable_board_membership(self):
+        get = FakeGet({"api.ashbyhq.com/posting-api/job-board/beta": {"jobs": [{"id": "j1"}]},
+                       "apply.workable.com/api/v1/widget/accounts/etg": {"jobs": [{"shortcode": "AB12"}]}})
+        self.assertEqual(jh.liveness("ashby:beta:j1", "", get), ("open", "on the ashby board"))
+        self.assertEqual(jh.liveness("ashby:beta:j2", "", get), ("closed", "gone from the ashby board"))
+        self.assertEqual(jh.liveness("workable:etg:AB12", "", get), ("open", "on the workable board"))
+        self.assertEqual(jh.liveness("workable:etg:ZZ99", "", get), ("closed", "gone from the workable board"))
+
+    def test_page_closure_text_and_guards(self):
+        url = "https://himalayas.app/x"
+        for body, want in [("<p>This job is no longer available.</p>", "closed"),
+                           ("<p>This position has been filled</p>", "closed"),
+                           ("<p>We are no longer open to relocation.</p>", "unknown"),
+                           ("<p>No longer accepting applications from agencies.</p>", "unknown"),
+                           ("<p>Build closed-loop control. The role is closed-loop.</p>", "unknown"),
+                           ("<p>Apply now</p>", "unknown")]:
+            with self.subTest(body=body):
+                got = jh.liveness("himalayas:x", url, FakeGet({url: body.encode()}))
+                self.assertEqual(got[0], want)
+                if "no longer available" in body:
+                    self.assertIn("no longer available", got[1])
+
+    def test_errors_are_unknown_except_404_410(self):
+        url = "https://himalayas.app/x"
+        gone = urllib.error.HTTPError(url, 410, "x", {}, None)
+        self.assertEqual(jh.liveness("himalayas:x", url, FakeGet({url: gone})), ("closed", "HTTP 410"))
+        denied = urllib.error.HTTPError(url, 403, "x", {}, None)
+        self.assertEqual(jh.liveness("himalayas:x", url, FakeGet({url: denied})), ("unknown", "HTTP 403"))
+        got = jh.liveness("himalayas:x", url, FakeGet({url: TimeoutError("slow")}))
+        self.assertEqual(got[0], "unknown")
+        self.assertIn("slow", got[1])
+
+
 if __name__ == "__main__":
     unittest.main()
