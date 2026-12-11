@@ -799,6 +799,13 @@ class TestRender(unittest.TestCase):
             os.utime(app / "cover-letter.html", (1, 1))
             self.assertEqual(jh.pending_renders(Path(d)), [app / "cv.html"])
 
+    def test_cover_letter_only_folder_renders_just_the_letter(self):
+        with tempfile.TemporaryDirectory() as d:
+            app = Path(d) / "2026-11-01-acme-backend"
+            app.mkdir()
+            (app / "cover-letter.html").write_text("<p>cl</p>")
+            self.assertEqual(jh.pending_renders(Path(d)), [app / "cover-letter.html"])
+
     def test_chrome_command(self):
         cmd = jh.chrome_cmd(Path("/a/cv.html"), Path("/a/cv.pdf"), Path("/tmp/prof"))
         self.assertIn("--headless=new", cmd)
@@ -1141,6 +1148,12 @@ class TestCheck(unittest.TestCase):
         self.cv("")
         jh.check([self.app], self.hunt, ["../vault/me.md"], TODAY)
         self.assertIn("Clean:", (self.app / "check.md").read_text(encoding="utf-8"))
+
+    def test_cover_letter_only_folder_is_checked(self):
+        # headhunter and getmatch applications have no cv.html (SKILL.md → no-CV sources).
+        self.cover("Cut costs by 40% at Acme.")
+        self.assertEqual(jh.check([self.app], self.hunt, ["../vault/me.md"], TODAY), {"2026-11-01-globex-backend": 1})
+        self.assertIn("| cover-letter.html | number | 40% |", (self.app / "check.md").read_text(encoding="utf-8"))
 
     def test_check_cli(self):
         cfg = self.root / "config.toml"
