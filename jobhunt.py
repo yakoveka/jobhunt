@@ -29,6 +29,15 @@
       Join your LinkedIn Connections.csv export (config linkedin_connections, or --csv) against open applications,
       the backlog and the ATS orgs in sources.toml. Writes <hunt_dir>/market/intros.md and prints one TSV row per
       contact. Weak name matches only with --weak. Never fetches anything.
+  jobhunt.py live ID|URL … [--state D] [--dismiss] [--date YYYY-MM-DD]
+      Check that scored listings (or raw URLs) are still open: the ATS API for Greenhouse/Lever/Ashby/Workable
+      listings, else the page (404/410 or an explicit closure sentence). Prints "status<TAB>reason<TAB>id" and a
+      LIVE summary; ambiguous answers are "unknown", never "closed". --dismiss takes closed scored listings off the
+      backlog (a dismissal line in <state>/scored/<date>.jsonl).
+  jobhunt.py sponsor COMPANY … [--state D] [--date YYYY-MM-DD]
+      Look companies up in the Dutch IND public register of recognised sponsors (cached in <state>/sponsor/,
+      re-fetched monthly). Prints "company<TAB>listed|check|not found<TAB>matches". Advisory: a company that isn't
+      found may hire under another legal name, so "not found" is unconfirmed, never a no.
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
 Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file never judges fit: `score` only adds up the agent's answers.
@@ -1581,6 +1590,94 @@ def render_intros(rows: list[dict], targets: dict[str, tuple[str, str]], people:
     return "\n".join(lines) + "\n"
 
 
+# ---------- liveness ----------
+# Closure sentences only. Guards keep live copy out: "no longer open to relocation", "accepting applications from agencies",
+# "closed-loop control".
+CLOSED_TEXT = re.compile(
+    r"no longer (?:accepting applications|available|open)\b(?! (?:to|from|via|by)\b)"
+    r"|(?:job|position|role|posting|vacancy|opening) (?:is|has been) (?:now )?(?:closed|filled|expired)\b(?!-)"
+    r"|(?:job|position|role|posting|vacancy) (?:has )?expired\b"
+    r"|вакансия (?:закрыта|в архиве)", re.I)
+HH_ARCHIVED = re.compile(r'"status":\{"archived":(true|false)')
+
+
+def liveness(jid: str, url: str, get: Get) -> tuple[str, str]:
+    """('open' | 'closed' | 'unknown', reason) for one listing. ATS listings ask the ATS API; others read the page."""
+    source, _, native = jid.partition(":")
+    org, _, job = native.partition(":")
+    q = lambda s: urllib.parse.quote(s, safe="")  # noqa: E731
+    try:
+        if source in ("greenhouse", "lever") and job:
+            api = (f"https://boards-api.greenhouse.io/v1/boards/{q(org)}/jobs/{q(job)}" if source == "greenhouse"
+                   else f"https://api.lever.co/v0/postings/{q(org)}/{q(job)}")
+            get(api)
+            return "open", f"{source} API lists it"
+        if source in ("ashby", "workable") and job:
+            board, key = (("https://api.ashbyhq.com/posting-api/job-board/", "id") if source == "ashby"
+                          else ("https://apply.workable.com/api/v1/widget/accounts/", "shortcode"))
+            ids = {r.get(key) for r in get_json(get, board + q(org)).get("jobs", [])}
+            if not ids:   # an empty board is more likely an outage or a moved board than every job closing at once
+                return "unknown", f"the {source} board lists no jobs"
+            return ("open", f"on the {source} board") if job in ids else ("closed", f"gone from the {source} board")
+        markup = get(url).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return "closed", f"HTTP {e.code}"
+        return "unknown", f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001 — network trouble is never evidence of a closed listing
+        return "unknown", f"{type(e).__name__}: {e}"
+    # hh-family pages embed the vacancy's state, and a UI string bundle that contains "вакансия закрыта" on every page.
+    if m := HH_ARCHIVED.search(html.unescape(markup)):
+        return ("closed", "page state: archived") if m[1] == "true" else ("open", "page state: not archived")
+    if m := CLOSED_TEXT.search(text(markup, None)):
+        return "closed", f'page says "{m[0]}"'
+    return "unknown", "page answered, no closure text"
+
+
+# ---------- visa sponsors ----------
+IND_REGISTER_URL = ("https://ind.nl/en/public-register-recognised-sponsors/"
+                    "public-register-regular-labour-and-highly-skilled-migrants")
+REGISTER_MAX_AGE_DAYS = 31   # IND updates it monthly
+
+
+def parse_ind_register(markup: str) -> tuple[list[tuple[str, str]], str]:
+    """(organisation, KvK number) rows of the IND register page, and its 'last updated' date as written."""
+    rows = [(html.unescape(n).strip(), k.strip())
+            for n, k in re.findall(r'<th scope="row">([^<]*)</th>\s*<td>([^<]*)</td>', markup)]
+    m = re.search(r"last updated on (\d{1,2} \w+ \d{4})", markup)
+    return rows, m[1] if m else "unknown date"
+
+
+def load_ind_register(state: Path, today: dt.date, get: Get) -> tuple[list[tuple[str, str]], str]:
+    """The register from <state>/sponsor/nl-ind.tsv, re-fetched when missing or older than REGISTER_MAX_AGE_DAYS."""
+    cache = state / "sponsor" / "nl-ind.tsv"
+    if cache.exists():
+        head, *lines = cache.read_text(encoding="utf-8").splitlines()
+        fetched, updated = head.removeprefix("# ").split("\t")
+        if (today - dt.date.fromisoformat(fetched)).days <= REGISTER_MAX_AGE_DAYS:
+            return [tuple(line.split("\t")) for line in lines], updated
+    rows, updated = parse_ind_register(get(IND_REGISTER_URL).decode("utf-8", "replace"))
+    if not rows:
+        raise ValueError(f"no rows parsed from {IND_REGISTER_URL}: the page layout changed")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(f"# {today.isoformat()}\t{updated}\n" + "".join(f"{n}\t{k}\n" for n, k in rows), encoding="utf-8")
+    return rows, updated
+
+
+def sponsor_verdict(company: str, register: list[tuple[str, str]]) -> tuple[str, list[str]]:
+    """('listed', exact/strong matches) | ('check', up to 5 weak matches) | ('not found', []).
+    Not found is never 'does not sponsor': brands, subsidiaries and new licences miss."""
+    tiers: dict[str, list[str]] = {"exact": [], "strong": [], "weak": []}
+    for name, kvk in register:
+        if tier := match_company(name, company):
+            tiers[tier].append(f"{name} (KvK {kvk})")
+    if tiers["exact"] or tiers["strong"]:
+        return "listed", tiers["exact"] + tiers["strong"]
+    if tiers["weak"]:
+        return "check", tiers["weak"][:5]
+    return "not found", []
+
+
 # ---------- dashboard ----------
 # Source of truth: frontmatter of applications/*/job.md (status, applied, reached, next_action_date…).
 # Pipeline.base gives the live views; this writes the infographic panels Bases can't draw.
@@ -1916,6 +2013,15 @@ def main(argv=None) -> int:
     n.add_argument("--out", type=Path, help="default: <hunt_dir>/market/intros.md")
     n.add_argument("--weak", action="store_true")
     n.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    l = sub.add_parser("live")
+    l.add_argument("items", nargs="+")
+    l.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    l.add_argument("--dismiss", action="store_true")
+    l.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    sp = sub.add_parser("sponsor")
+    sp.add_argument("companies", nargs="+")
+    sp.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    sp.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -1994,6 +2100,42 @@ def main(argv=None) -> int:
         for r in rows:
             print("\t".join((r["company"], r["where"], r["tier"], r["name"], r["position"], r["url"])))
         print(f"INTROS {len(rows)} contacts at {len({norm_company(r['company']) for r in rows})} companies → {out}")
+        return 0
+
+    if a.cmd == "live":
+        records, _ = load_scored(a.state)
+        counts = {"open": 0, "closed": 0, "unknown": 0}
+        dismissals = []
+        for item in a.items:
+            if item in records:
+                jid, url = item, records[item]["answer"]["url"]
+            elif item.startswith(("http://", "https://")):
+                jid, url = "url:" + item.split("?")[0].rstrip("/"), item
+            else:
+                print(f"unknown\tnot a scored id or URL\t{item}")
+                counts["unknown"] += 1
+                continue
+            status, reason = liveness(jid, url, http_get)
+            counts[status] += 1
+            print(f"{status}\t{reason}\t{jid}")
+            if status == "closed" and a.dismiss and jid in records:
+                dismissals.append({"id": jid, "dismissed": a.date.isoformat(), "reason": f"closed: {reason}"})
+        if dismissals:
+            path = a.state / "scored" / f"{a.date.isoformat()}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.writelines(json.dumps(d, ensure_ascii=False) + "\n" for d in dismissals)
+        print(f"LIVE {counts['open']} open · {counts['closed']} closed · {counts['unknown']} unknown"
+              + (f" · {len(dismissals)} dismissed" if dismissals else ""))
+        return 0
+
+    if a.cmd == "sponsor":
+        register, updated = load_ind_register(a.state, a.date, http_get)
+        for company in a.companies:
+            verdict, matches = sponsor_verdict(company, register)
+            note = "; ".join(matches) if matches else "unconfirmed: it may hire under another legal name"
+            print(f"{company}\t{verdict}\t{note}")
+        print(f"SPONSOR IND register updated {updated}, {len(register)} sponsors")
         return 0
 
     if a.cmd == "check":

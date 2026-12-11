@@ -1535,5 +1535,156 @@ class TestYC(unittest.TestCase):
         self.assertEqual(jh.reject_reason({**j, "title": "Product Designer"}, CFG, TODAY), "title")
 
 
+class TestLiveness(unittest.TestCase):
+    def test_greenhouse_200_open_404_closed(self):
+        jid, url = "greenhouse:acme:123", "https://boards.greenhouse.io/acme/jobs/123"
+        api = "boards-api.greenhouse.io/v1/boards/acme/jobs/123"
+        self.assertEqual(jh.liveness(jid, url, FakeGet({api: b"{}"})), ("open", "greenhouse API lists it"))
+        gone = urllib.error.HTTPError(url, 404, "x", {}, None)
+        self.assertEqual(jh.liveness(jid, url, FakeGet({api: gone})), ("closed", "HTTP 404"))
+
+    def test_lever_uses_per_job_api(self):
+        get = FakeGet({"api.lever.co/v0/postings/gamma/abc-1": b"{}"})
+        self.assertEqual(jh.liveness("lever:gamma:abc-1", "https://jobs.lever.co/gamma/abc-1", get),
+                         ("open", "lever API lists it"))
+        self.assertEqual(get.calls, ["https://api.lever.co/v0/postings/gamma/abc-1"])
+
+    def test_ashby_and_workable_board_membership(self):
+        get = FakeGet({"api.ashbyhq.com/posting-api/job-board/beta": {"jobs": [{"id": "j1"}]},
+                       "apply.workable.com/api/v1/widget/accounts/etg": {"jobs": [{"shortcode": "AB12"}]}})
+        self.assertEqual(jh.liveness("ashby:beta:j1", "", get), ("open", "on the ashby board"))
+        self.assertEqual(jh.liveness("ashby:beta:j2", "", get), ("closed", "gone from the ashby board"))
+        self.assertEqual(jh.liveness("workable:etg:AB12", "", get), ("open", "on the workable board"))
+        self.assertEqual(jh.liveness("workable:etg:ZZ99", "", get), ("closed", "gone from the workable board"))
+        empty = FakeGet({"api.ashbyhq.com": {}})
+        self.assertEqual(jh.liveness("ashby:beta:j1", "", empty), ("unknown", "the ashby board lists no jobs"))
+
+    def test_page_closure_text_and_guards(self):
+        url = "https://himalayas.app/x"
+        for body, want in [("<p>This job is no longer available.</p>", "closed"),
+                           ("<p>This position has been filled</p>", "closed"),
+                           ("<p>We are no longer open to relocation.</p>", "unknown"),
+                           ("<p>No longer accepting applications from agencies.</p>", "unknown"),
+                           ("<p>Build closed-loop control. The role is closed-loop.</p>", "unknown"),
+                           ("<p>Apply now</p>", "unknown")]:
+            with self.subTest(body=body):
+                got = jh.liveness("himalayas:x", url, FakeGet({url: body.encode()}))
+                self.assertEqual(got[0], want)
+                if "no longer available" in body:
+                    self.assertIn("no longer available", got[1])
+
+    def test_hh_page_state_beats_its_string_bundle(self):
+        url = "https://tbilisi.headhunter.ge/vacancy/1"
+        bundle = '<div>{&#34;applicant.discardReason.VACANCY_CLOSED&#34;:&#34;Отказ: вакансия закрыта&#34;}</div>'
+        for flag, want in [("false", ("open", "page state: not archived")), ("true", ("closed", "page state: archived"))]:
+            with self.subTest(flag=flag):
+                body = bundle + f'<template>{{&#34;status&#34;:{{&#34;archived&#34;:{flag},&#34;disabled&#34;:false}}}}</template>'
+                self.assertEqual(jh.liveness("headhunter:1", url, FakeGet({url: body.encode()})), want)
+
+    def test_errors_are_unknown_except_404_410(self):
+        url = "https://himalayas.app/x"
+        gone = urllib.error.HTTPError(url, 410, "x", {}, None)
+        self.assertEqual(jh.liveness("himalayas:x", url, FakeGet({url: gone})), ("closed", "HTTP 410"))
+        denied = urllib.error.HTTPError(url, 403, "x", {}, None)
+        self.assertEqual(jh.liveness("himalayas:x", url, FakeGet({url: denied})), ("unknown", "HTTP 403"))
+        got = jh.liveness("himalayas:x", url, FakeGet({url: TimeoutError("slow")}))
+        self.assertEqual(got[0], "unknown")
+        self.assertIn("slow", got[1])
+
+    def test_live_cli_dismisses_closed_scored_listing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, hunt, cfg = root / "state", root / "hunt", root / "config.toml"
+            hunt.mkdir()
+            write_scored(state, "2026-12-01", [answer(id="greenhouse:acme:1",
+                                                      url="https://boards.greenhouse.io/acme/jobs/1")])
+            cfg.write_text(f'hunt_dir = "{hunt}"\n'
+                           "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+            gone = urllib.error.HTTPError("u", 404, "x", {}, None)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    unittest.mock.patch.object(jh, "http_get", FakeGet({"boards-api.greenhouse.io": gone})):
+                rc = jh.main(["--config", str(cfg), "live", "greenhouse:acme:1", "nonsense",
+                              "--state", str(state), "--dismiss", "--date", "2026-12-02"])
+            lines = out.getvalue().splitlines()
+            self.assertEqual(rc, 0)
+            self.assertIn("closed\tHTTP 404\tgreenhouse:acme:1", lines)
+            self.assertIn("unknown\tnot a scored id or URL\tnonsense", lines)
+            self.assertEqual(lines[-1], "LIVE 0 open · 1 closed · 1 unknown · 1 dismissed")
+            self.assertEqual(json.loads((state / "scored" / "2026-12-02.jsonl").read_text(encoding="utf-8")),
+                             {"id": "greenhouse:acme:1", "dismissed": "2026-12-02",
+                              "reason": "closed: HTTP 404"})
+            self.assertEqual(jh.load_scored(state)[0]["greenhouse:acme:1"]["dismissed"], dt.date(2026, 12, 2))
+
+
+IND_PAGE = """<table><thead><tr><th scope="col">Organisation</th>
+<th scope="col">KVK (Chamber of Commerce) number</th></tr></thead><tbody>
+<tr><th scope="row">Adyen N.V.</th><td>34259528</td></tr>
+<tr><th scope="row">Adyen Netherlands B.V.</th><td>34156015</td></tr>
+<tr><th scope="row">Booking.com B.V.</th><td>31047344</td></tr>
+<tr><th scope="row">Booking Experts B.V.</th><td>11111111</td></tr>
+<tr><th scope="row">A&amp;S System Integrators B.V.</th><td>22222222</td></tr>
+</tbody></table><p>The overview was last updated on 1 December 2026.</p>"""
+
+
+class TestSponsor(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_parse_register_rows_and_date(self):
+        rows, updated = jh.parse_ind_register(IND_PAGE)
+        self.assertEqual(len(rows), 5)
+        self.assertIn(("A&S System Integrators B.V.", "22222222"), rows)
+        self.assertEqual(updated, "1 December 2026")
+
+    def test_verdicts(self):
+        register, _ = jh.parse_ind_register(IND_PAGE)
+        verdict, matches = jh.sponsor_verdict("Adyen", register)
+        self.assertEqual(verdict, "listed")
+        self.assertIn("Adyen N.V. (KvK 34259528)", matches)
+        # "Adyen Netherlands B.V." adds a distinctive word the query lacks: weak, so not a listed match.
+        self.assertEqual(jh.sponsor_verdict("Adyen Netherlands", register),
+                         ("listed", ["Adyen Netherlands B.V. (KvK 34156015)"]))
+        self.assertEqual(jh.sponsor_verdict("Booking.com", register), ("listed", ["Booking.com B.V. (KvK 31047344)"]))
+        self.assertEqual(jh.sponsor_verdict("Booking Rooms", register),
+                         ("check", ["Booking.com B.V. (KvK 31047344)", "Booking Experts B.V. (KvK 11111111)"]))
+        self.assertEqual(jh.sponsor_verdict("Polarsteps", register), ("not found", []))
+
+    def test_cache_used_until_31_days_then_refetched(self):
+        get = FakeGet({"ind.nl": IND_PAGE.encode()})
+        rows, updated = jh.load_ind_register(self.state, dt.date(2026, 12, 1), get)
+        self.assertEqual((len(rows), updated), (5, "1 December 2026"))
+        self.assertTrue((self.state / "sponsor" / "nl-ind.tsv").exists())
+        self.assertEqual(len(get.calls), 1)
+        jh.load_ind_register(self.state, dt.date(2026, 12, 20), get)
+        self.assertEqual(len(get.calls), 1)
+        jh.load_ind_register(self.state, dt.date(2027, 1, 5), get)
+        self.assertEqual(len(get.calls), 2)
+        with self.assertRaisesRegex(ValueError, "layout changed"):
+            jh.load_ind_register(Path(self.tmp.name) / "empty", dt.date(2027, 2, 1),
+                                 FakeGet({"ind.nl": b"<html>moved</html>"}))
+
+    def test_sponsor_cli(self):
+        hunt = Path(self.tmp.name) / "hunt"
+        hunt.mkdir()
+        cfg = Path(self.tmp.name) / "config.toml"
+        cfg.write_text(f'hunt_dir = "{hunt}"\n'
+                       "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                unittest.mock.patch.object(jh, "http_get", lambda url: IND_PAGE.encode()):
+            rc = jh.main(["--config", str(cfg), "sponsor", "Adyen", "Polarsteps",
+                          "--state", str(self.state), "--date", "2026-12-11"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(line.startswith("Adyen\tlisted\t") for line in lines), lines)
+        self.assertIn("Polarsteps\tnot found\tunconfirmed: it may hire under another legal name", lines)
+        self.assertEqual(lines[-1], "SPONSOR IND register updated 1 December 2026, 5 sponsors")
+
+
 if __name__ == "__main__":
     unittest.main()
