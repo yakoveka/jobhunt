@@ -31,8 +31,8 @@ flowchart LR
   C -. Mondays .-> W[jobhunt.py demand + market/week.md: funnel review + targeting proposals]
 ```
 
-- `jobhunt.py`: stdlib-only Python. It fetches, prefilters (including companies you applied to in the last 60 days), dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, renders PDFs and builds the dashboard. It never judges fit.
-- `SKILL.md`: the `/jobs` Claude Code skill that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `prep <application>`, `offer <application>`, `gaps`, `status`).
+- `jobhunt.py`: stdlib-only Python. It fetches, prefilters (including companies you applied to in the last 60 days), dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, finds people you know at target companies, renders PDFs and builds the dashboard. It never judges fit.
+- `SKILL.md`: the `/jobs` Claude Code skill that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `prep <application>`, `debrief <application>`, `contact <application>`, `offer <application>`, `gaps`, `status`).
 - `run-daily.sh` + `install.sh`: the daily schedule (launchd).
 - `templates/`: what your hunt dir starts from, filled with an example persona.
 
@@ -49,8 +49,8 @@ Your data lives in a **hunt dir** that you choose, outside this repo. Nothing pe
   inbox.md               your notes on the day ("applied to Acme", "rejected by X"); the next daily run applies them
   daily/                 one digest per day
   applications/<date>-<company>-<role>/   job.md (tracker entry), fit.md (incl. form answers, offer), cv.html/.pdf, cover-letter.html/.pdf,
-                         check.md (fact check), prep.md (interview rounds)
-  market/                weekly reviews; demand.md (skills asked for vs. met, CV bullet usage)
+                         check.md (fact check), prep.md (interview rounds and debriefs)
+  market/                weekly reviews; demand.md (skills asked for vs. met, CV bullet usage); intros.md (who you know where)
   backlog.md             generated: scored listings not drafted yet, kept 21 days
   dashboard.md           generated KPIs, charts, what needs action
   Pipeline.base          Obsidian Kanban/table views (optional)
@@ -60,7 +60,9 @@ The tracker is the frontmatter of each `applications/*/job.md` (`status: drafted
 
 For the free-text questions on an application form, run `/jobs answers <company>` with the questions pasted or as a screenshot: it drafts answers from your evidence within each field's character limit, shows the character counts, and saves them to that application's `fit.md` so later answers stay consistent.
 
-After a screen is booked, `/jobs prep <company>` adds a round to `prep.md`: likely questions mapped to your stories, the gaps they'll probe, questions to ask, a dated company brief and logistics (the daily run does this two days ahead). `/jobs offer <company>` records an offer, compares it with your floor, target and other offers, and drafts accept / negotiate / ask-for-time replies. `/jobs gaps` walks you through the skills listings keep asking for: each one becomes a profile fact in your words, a "not claimed" line, or something to learn.
+After a screen is booked, `/jobs prep <company>` adds a round to `prep.md`: likely questions mapped to your stories, the gaps they'll probe, questions to ask, a dated company brief and logistics (the daily run does this two days ahead). After the round, `/jobs debrief <company>` records what they asked, what landed and what didn't, and the gaps they probed; the next `prep` builds on it. `/jobs offer <company>` records an offer, compares it with your floor, target and other offers, and drafts accept / negotiate / ask-for-time replies. `/jobs gaps` walks you through the skills listings keep asking for: each one becomes a profile fact in your words, a "not claimed" line, or something to learn.
+
+Referrals beat cold applications. Export your LinkedIn connections (SETUP.md → LinkedIn connections) and `jobhunt.py intros` lists the people you know at your open applications, backlog listings and watched companies in `market/intros.md`. The daily run writes a referral ask into the fit notes of each draft where you know someone, and `/jobs contact <company>` drafts a short note to them (or to a hiring manager or recruiter it finds) for you to send.
 
 ## Sources
 

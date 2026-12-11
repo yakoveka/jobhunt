@@ -970,6 +970,15 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(c["hunt_dir"], Path.home() / "hunt")
         self.assertEqual(c["profile"], ["profile/*.md"])
 
+    def test_linkedin_connections_optional_and_expanded(self):
+        base = 'hunt_dir = "/x"\n'
+        goal = "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 5\n"
+        self.assertIsNone(jh.load_config(self.write(base + goal))["linkedin_connections"])
+        c = jh.load_config(self.write(base + 'linkedin_connections = "~/c.csv"\n' + goal))
+        self.assertEqual(c["linkedin_connections"], Path.home() / "c.csv")
+        with self.assertRaisesRegex(jh.ConfigError, "linkedin_connections"):
+            jh.load_config(self.write(base + "linkedin_connections = 3\n" + goal))
+
     def test_invalid_config_names_the_problem(self):
         with self.assertRaisesRegex(jh.ConfigError, "not found.*jobs setup"):
             jh.load_config(self.root / "missing.toml")
@@ -1259,6 +1268,104 @@ class TestDemand(unittest.TestCase):
         rows, listings = jh.skill_demand(records, TODAY, 90)
         self.assertEqual(listings, 5)
         self.assertEqual([r["skill"] for r in rows], ["B", "A"])
+
+
+class TestIntros(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_match_company_tiers(self):
+        for a, b, want in [("GE HealthCare", "GE Healthcare", "exact"), ("Acme GmbH", "Acme", "exact"),
+                           ("Go Daddy", "GoDaddy", "exact"), ("Siemens", "Siemens Software", "strong"),
+                           ("Booking.com B.V.", "Booking", "strong"), ("Adyen N.V.", "Adyen", "strong"),
+                           ("Epic Systems", "Epic Games", "weak"),
+                           ("Loop", "Loopio", None), ("Acme", "Globex", None)]:
+            with self.subTest(a=a, b=b):
+                self.assertEqual(jh.match_company(a, b), want)
+
+    def test_read_connections_skips_preamble_and_email(self):
+        csv_path = self.root / "Connections.csv"
+        csv_path.write_text(
+            "Notes:\n"
+            '"When exporting your connection data, you may notice that some of the email addresses are missing, so ..."\n'
+            "\n"
+            "First Name,Last Name,URL,Email Address,Company,Position,Connected On\n"
+            "Jane,Doe,https://www.linkedin.com/in/jane,jane@x.io,Acme GmbH,Engineering Manager,01 Dec 2026\n"
+            "Bob,Roe,https://www.linkedin.com/in/bob,,,Founder,02 Dec 2026\n", encoding="utf-8")
+        people = jh.read_connections(csv_path)
+        self.assertEqual(people, [{"name": "Jane Doe", "company": "Acme GmbH", "position": "Engineering Manager",
+                                   "url": "https://www.linkedin.com/in/jane"}])
+        self.assertFalse(any("jane@x.io" in v for p in people for v in p.values()))
+
+    def test_read_connections_without_header_raises(self):
+        csv_path = self.root / "bad.csv"
+        csv_path.write_text("a,b\n1,2\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "First Name"):
+            jh.read_connections(csv_path)
+
+    def test_intro_targets_order_and_closed(self):
+        apps = self.root / "applications"
+        app_note(apps, "2026-11-20-acme", company="Acme", status="sent")
+        app_note(apps, "2026-11-21-initech", company="Initech", status="rejected")
+        rows = [{"company": "Globex", "bucket": "ready"}, {"company": "Acme GmbH", "bucket": "ready"}]
+        app_note(apps, "2026-11-22-wikimedia", company="Wikimedia Foundation", status="sent")
+        targets = jh.intro_targets(apps, {"ats": {"greenhouse": ["umbrella", "wikimedia"]}}, rows)
+        self.assertEqual(targets, {"acme": ("Acme", "application: sent"), "globex": ("Globex", "backlog: ready"),
+                                   "wikimediafoundation": ("Wikimedia Foundation", "application: sent"),
+                                   "umbrella": ("umbrella", "watchlist: greenhouse")})
+
+    def test_join_hides_weak_unless_asked(self):
+        people = [{"name": "Jane Doe", "company": "Epic Games", "position": "", "url": "u1"},
+                  {"name": "Ann Lee", "company": "Acme GmbH", "position": "CTO", "url": "u2"}]
+        targets = {"epicsystems": ("Epic Systems", "backlog: ready"), "acme": ("Acme", "application: sent")}
+        rows = jh.join_intros(people, targets)
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r["name"], r["tier"], r["company"], r["company_seen"]),
+                         ("Ann Lee", "exact", "Acme", "Acme GmbH"))
+        asked = jh.join_intros(people, targets, weak=True)
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(asked[0]["company"], "Acme")
+
+    def test_render_intros_lists_contacts_and_search_links(self):
+        people = [{"name": "Ann Lee", "company": "Acme GmbH", "position": "CTO", "url": "u2"}]
+        targets = {"epicsystems": ("Epic Systems", "backlog: ready"), "acme": ("Acme", "application: sent")}
+        rows = jh.join_intros(people, targets)
+        md = jh.render_intros(rows, targets, 2, TODAY)
+        self.assertIn("## Acme · application: sent", md)
+        self.assertIn('Ann Lee, CTO · works at "Acme GmbH" (exact)', md)
+        self.assertIn("## No first-degree contact", md)
+        self.assertIn("Epic Systems · backlog: ready", md)
+        self.assertIn("keywords=Epic%20Systems&network=%5B%22S%22%5D", md)
+        self.assertNotIn("watchlist", md.split("## No first-degree contact", 1)[1])
+
+    def test_intros_cli(self):
+        hunt, state = self.root / "hunt", self.root / "state"
+        hunt.mkdir()
+        state.mkdir()
+        app_note(hunt / "applications", "2026-11-20-acme-x", company="Acme", status="sent")
+        (hunt / "sources.toml").write_text('[ats]\ngreenhouse = ["globex"]\n', encoding="utf-8")
+        csv_path = self.root / "Connections.csv"
+        csv_path.write_text("First Name,Last Name,URL,Email Address,Company,Position,Connected On\n"
+                            "Ann,Lee,u2,,Acme Inc,CTO,x\n"
+                            "Jo,Ko,u3,,Globex,Recruiter,x\n", encoding="utf-8")
+        cfg = self.root / "config.toml"
+        cfg.write_text(f'hunt_dir = "{hunt}"\n'
+                       "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = jh.main(["--config", str(cfg), "intros", "--csv", str(csv_path), "--state", str(state),
+                          "--date", "2026-12-01"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.getvalue().splitlines()[-1].startswith("INTROS 2 contacts at 2 companies"))
+        self.assertIn("Ann Lee, CTO", (hunt / "market" / "intros.md").read_text(encoding="utf-8"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = jh.main(["--config", str(cfg), "intros", "--state", str(state), "--date", "2026-12-01"])
+        self.assertEqual(rc, 1)
 
 
 class TestSecrets(unittest.TestCase):

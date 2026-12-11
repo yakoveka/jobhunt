@@ -25,6 +25,10 @@
   jobhunt.py demand [--state D] [--apps D] [--out F] [--days N] [--date YYYY-MM-DD]
       Write <hunt_dir>/market/demand.md: skills asked for in the last N days of scored listings (met / partly /
       missing) and how often each cv-master.html bullet is used in tailored CVs.
+  jobhunt.py intros [--csv F] [--state D] [--apps D] [--out F] [--weak] [--date YYYY-MM-DD]
+      Join your LinkedIn Connections.csv export (config linkedin_connections, or --csv) against open applications,
+      the backlog and the ATS orgs in sources.toml. Writes <hunt_dir>/market/intros.md and prints one TSV row per
+      contact. Weak name matches only with --weak. Never fetches anything.
 
 Paths and the goal come from ~/.config/jobhunt/config.toml (override: --config or $JOBHUNT_CONFIG).
 Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file never judges fit: `score` only adds up the agent's answers.
@@ -32,6 +36,7 @@ Stdlib only. The LLM side (judging fit, drafting) lives in SKILL.md; this file n
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import email.utils
 import glob
@@ -1462,6 +1467,120 @@ tags:
     return "\n".join(parts)
 
 
+# ---------- warm intros ----------
+# Words that say nothing about which company it is: "Siemens Software" is still Siemens, "Epic Games" is not Epic Systems.
+GENERIC_WORDS = frozenset("""the a an and of for co com io inc llc ltd gmbh ag sa sas bv nv plc oy ab as
+    group holding holdings international global worldwide enterprises ventures partners consulting foundation
+    technologies technology tech software systems solutions services labs lab digital""".split())
+
+
+def company_words(name: str) -> set[str]:
+    """Distinctive lowercase words of a company name (legal forms, generic words and single letters dropped:
+    'Adyen N.V.' is {'adyen'})."""
+    s = LEGAL_FORMS.sub("", re.sub(r"^\s*ооо\s+", "", name.strip(), flags=re.I)).lower()
+    return {w for w in re.findall(r"[a-z0-9а-яё]+", s) if len(w) > 1 and w not in GENERIC_WORDS}
+
+
+def match_company(a: str, b: str) -> str | None:
+    """'exact' (same normalised name), 'strong' (same distinctive words), 'weak' (some shared) or None.
+    No substring matching: 'Loop' never matches 'Loopio'."""
+    if norm_company(a) and norm_company(a) == norm_company(b):
+        return "exact"
+    wa, wb = company_words(a), company_words(b)
+    shared = wa & wb
+    if not shared:
+        return None
+    return "strong" if wa == wb and any(len(w) >= 3 for w in shared) else "weak"
+
+
+def read_connections(path: Path) -> list[dict]:
+    """People in a LinkedIn Connections.csv export: name, company, position, url. The export opens with a
+    free-text Notes preamble, so the header row is found by content. The email column is never read."""
+    rows = list(csv.reader(path.read_text(encoding="utf-8-sig").splitlines()))
+    for i, row in enumerate(rows):
+        cells = [c.strip().lower() for c in row]
+        if "first name" in cells and "company" in cells:
+            col = {name: cells.index(name) for name in ("first name", "last name", "url", "company", "position")
+                   if name in cells}
+            break
+    else:
+        raise ValueError(f"{path}: no header row with 'First Name' and 'Company'")
+    cell = lambda r, k: r[col[k]].strip() if k in col and col[k] < len(r) else ""  # noqa: E731
+    out = []
+    for r in rows[i + 1:]:
+        if cell(r, "company"):
+            out.append({"name": f"{cell(r, 'first name')} {cell(r, 'last name')}".strip(),
+                        "company": cell(r, "company"), "position": cell(r, "position"), "url": cell(r, "url")})
+    return out
+
+
+CLOSED_STATUSES = ("rejected", "withdrawn", "skipped")
+
+
+def intro_targets(apps: Path, sources: dict, backlog_rows: list[dict]) -> dict[str, tuple[str, str]]:
+    """Companies worth a warm intro, keyed by norm_company: (display name, where it is in the hunt).
+    Open applications first, then backlog listings, then the ATS orgs in sources.toml; the first of any names
+    that match strongly ('Wikimedia Foundation', the org 'wikimedia') wins."""
+    targets: dict[str, tuple[str, str]] = {}
+
+    def add(name: str, where: str) -> None:
+        key = norm_company(name)
+        if key and not any(match_company(name, n) in ("exact", "strong") for n, _ in targets.values()):
+            targets[key] = (name, where)
+
+    for note in sorted(apps.glob("*/job.md")):
+        fm = read_frontmatter(note)
+        if fm.get("company") and fm.get("status") not in CLOSED_STATUSES:
+            add(fm["company"], f"application: {fm.get('status') or 'unknown'}")
+    for r in backlog_rows:
+        add(r["company"], f"backlog: {r['bucket']}")
+    for ats, orgs in sorted(sources.get("ats", {}).items()):
+        for org in orgs:
+            add(org, f"watchlist: {ats}")
+    return targets
+
+
+def join_intros(people: list[dict], targets: dict[str, tuple[str, str]], weak: bool = False) -> list[dict]:
+    """One row per (person, target company) match: exact and strong always, weak only when asked."""
+    out = []
+    for name, where in targets.values():
+        for p in people:
+            tier = match_company(p["company"], name)
+            if tier and (tier != "weak" or weak):
+                out.append({"company": name, "where": where, "tier": tier, "name": p["name"],
+                            "position": p["position"], "url": p["url"], "company_seen": p["company"]})
+    out.sort(key=lambda r: (r["where"].split(":")[0] != "application", r["company"].lower(), r["tier"], r["name"]))
+    return out
+
+
+def people_search_url(company: str) -> str:
+    """LinkedIn people search for 2nd-degree contacts at a company. Built, never fetched: the user opens it."""
+    return ("https://www.linkedin.com/search/results/people/?keywords="
+            f"{urllib.parse.quote(company)}&network=%5B%22S%22%5D")
+
+
+def render_intros(rows: list[dict], targets: dict[str, tuple[str, str]], people: int, today: dt.date) -> str:
+    """market/intros.md: who you know at each target company, then a 2nd-degree search link for the
+    applications and backlog companies where you know nobody."""
+    known = {norm_company(r["company"]) for r in rows}
+    lines = ["---", f"updated: {today.isoformat()}", "tags: [job-hunt]", "---", "# Warm intros", "",
+             "> Generated by `jobhunt.py intros` from your LinkedIn connections export: don't edit. "
+             "A match is a name match: check the person really works there before asking.", "",
+             f"**{len(rows)} contacts at {len(known)} of {len(targets)} target companies** (from {people} connections)", ""]
+    company = None
+    for r in rows:
+        if r["company"] != company:
+            company = r["company"]
+            lines += ["", f"## {company} · {r['where']}", f"- [2nd-degree search]({people_search_url(company)})"]
+        who = f"{r['name']}, {r['position']}" if r["position"] else r["name"]
+        lines.append(f"- {who} · works at \"{r['company_seen']}\" ({r['tier']}) · [profile]({r['url']})")
+    rest = [(n, w) for k, (n, w) in targets.items() if k not in known and not w.startswith("watchlist")]
+    if rest:
+        lines += ["", "## No first-degree contact"]
+        lines += [f"- {n} · {w} · [2nd-degree search]({people_search_url(n)})" for n, w in sorted(rest, key=lambda t: t[0].lower())]
+    return "\n".join(lines) + "\n"
+
+
 # ---------- dashboard ----------
 # Source of truth: frontmatter of applications/*/job.md (status, applied, reached, next_action_date…).
 # Pipeline.base gives the live views; this writes the infographic panels Bases can't draw.
@@ -1691,8 +1810,8 @@ class ConfigError(Exception):
 
 
 def load_config(path: Path) -> dict:
-    """Read and validate the config: {hunt_dir: Path, profile: [glob], goal: {start, deadline, per_week}}.
-    Profile globs are relative to hunt_dir."""
+    """Read and validate the config: {hunt_dir: Path, profile: [glob], goal: {start, deadline, per_week},
+    linkedin_connections: Path | None}. Profile globs are relative to hunt_dir."""
     if not path.exists():
         raise ConfigError(f"config {path} not found: run `/jobs setup` or `jobhunt.py init <hunt_dir>`")
     try:
@@ -1710,8 +1829,12 @@ def load_config(path: Path) -> dict:
     for key, kind in (("start", dt.date), ("deadline", dt.date), ("per_week", int)):
         if not isinstance(goal.get(key), kind) or isinstance(goal.get(key), (dt.datetime, bool)):
             raise ConfigError(f"{path}: goal.{key} must be {'a date like 2026-12-31' if kind is dt.date else 'an integer'}")
+    linkedin = raw.get("linkedin_connections")
+    if linkedin is not None and not isinstance(linkedin, str):
+        raise ConfigError(f"{path}: linkedin_connections must be a path string")
     return {"hunt_dir": Path(raw["hunt_dir"]).expanduser(), "profile": profile,
-            "goal": {k: goal[k] for k in ("start", "deadline", "per_week")}}
+            "goal": {k: goal[k] for k in ("start", "deadline", "per_week")},
+            "linkedin_connections": Path(linkedin).expanduser() if linkedin else None}
 
 
 def where(c: dict) -> list[Path]:
@@ -1786,6 +1909,13 @@ def main(argv=None) -> int:
     m.add_argument("--out", type=Path, help="default: <hunt_dir>/market/demand.md")
     m.add_argument("--days", type=int, default=90)
     m.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
+    n = sub.add_parser("intros")
+    n.add_argument("--csv", type=Path, help="LinkedIn Connections.csv export; default: config linkedin_connections")
+    n.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    n.add_argument("--apps", type=Path, help="default: <hunt_dir>/applications")
+    n.add_argument("--out", type=Path, help="default: <hunt_dir>/market/intros.md")
+    n.add_argument("--weak", action="store_true")
+    n.add_argument("--date", type=dt.date.fromisoformat, default=dt.date.today())
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -1844,6 +1974,27 @@ def main(argv=None) -> int:
             print("\t".join(clean(r[k]) for k in cols))
         print(f"wrote {out}", file=sys.stderr)
         return 1 if any(Path(p.split(":")[0]).stem == a.date.isoformat() for p in problems) else 0
+
+    if a.cmd == "intros":
+        csv_path = a.csv or c["linkedin_connections"]
+        if not csv_path:
+            print("jobhunt: no LinkedIn export: set linkedin_connections in the config or pass --csv", file=sys.stderr)
+            return 1
+        people = read_connections(csv_path)
+        records, _ = load_scored(a.state)
+        apps = a.apps or hunt / "applications"
+        rows_b, _ = backlog(records, apps, a.date)
+        sources_file = hunt / "sources.toml"
+        sources = tomllib.loads(sources_file.read_text(encoding="utf-8")) if sources_file.exists() else {}
+        targets = intro_targets(apps, sources, rows_b)
+        rows = join_intros(people, targets, a.weak)
+        out = a.out or hunt / "market" / "intros.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(render_intros(rows, targets, len(people), a.date), encoding="utf-8")
+        for r in rows:
+            print("\t".join((r["company"], r["where"], r["tier"], r["name"], r["position"], r["url"])))
+        print(f"INTROS {len(rows)} contacts at {len({norm_company(r['company']) for r in rows})} companies → {out}")
+        return 0
 
     if a.cmd == "check":
         apps = a.apps or hunt / "applications"
