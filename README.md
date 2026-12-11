@@ -4,7 +4,7 @@ A job-search assistant that runs on your Mac with [Claude Code](https://claude.c
 
 1. pulls fresh listings from public job boards and company career pages,
 2. scores each one against **your** criteria (requirements met, role, location, seniority, pay, hard-nos): the agent judges each factor and code adds up the points, so scores don't drift,
-3. fully drafts the best 3–5 applications from today's listings and a 21-day backlog of good ones not drafted yet: a tailored CV and cover letter (as PDFs), plus fit notes with screening answers and the exact steps to apply, then fact-checks every number and name in them against your profile,
+3. fully drafts the best 3–5 applications from today's listings and a 21-day backlog of good ones not drafted yet: a tailored CV and cover letter (as PDFs; headhunter.ge and getmatch applications get no CV, since those sites apply without one), plus fit notes with screening answers and the exact steps to apply, then fact-checks every number and name in them against your profile,
 4. drafts follow-up messages for applications that went quiet, and prep notes before each interview,
 5. updates a pipeline dashboard and sends you a notification.
 
@@ -48,7 +48,7 @@ Your data lives in a **hunt dir** that you choose, outside this repo. Nothing pe
   sources.toml           which boards/companies to fetch and the loose prefilter
   inbox.md               your notes on the day ("applied to Acme", "rejected by X"); the next daily run applies them
   daily/                 one digest per day
-  applications/<date>-<company>-<role>/   job.md (tracker entry), fit.md (incl. form answers, offer), cv.html/.pdf, cover-letter.html/.pdf,
+  applications/<date>-<company>-<role>/   job.md (tracker entry), fit.md (incl. form answers, offer), cv.html/.pdf (not for headhunter/getmatch), cover-letter.html/.pdf,
                          check.md (fact check), prep.md (interview rounds and debriefs)
   market/                weekly reviews; demand.md (skills asked for vs. met, CV bullet usage); intros.md (who you know where)
   backlog.md             generated: scored listings not drafted yet, kept 21 days

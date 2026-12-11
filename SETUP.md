@@ -80,7 +80,7 @@ Find a real listing you'd apply to and run:
 /jobs draft https://example.com/jobs/123
 ```
 
-Open the folder it prints and read `fit.md`, `cv.html` and `cover-letter.html`. When something is off, fix the source (profile, criteria, voice), not just the draft, so the next drafts improve. Then render the PDFs:
+Open the folder it prints and read `fit.md`, `cv.html` (headhunter and getmatch listings get none) and `cover-letter.html`. When something is off, fix the source (profile, criteria, voice), not just the draft, so the next drafts improve. Then render the PDFs:
 
 ```sh
 python3 ~/.claude/skills/jobs/jobhunt.py render
@@ -122,7 +122,7 @@ Then run `python3 ~/.claude/skills/jobs/jobhunt.py intros`. It reads the file lo
 ## Daily routine
 
 1. Open `daily/<today>.md` from the notification.
-2. For each draft: skim `fit.md` (and `check.md`, if the notification says claims need checking), check `cv.pdf` / `cover-letter.pdf`, and apply using the "How to apply" section (form questions: `/jobs answers <company>` with the questions or a screenshot). Then add "applied to Acme" to `inbox.md`, tell `/jobs` "sent Acme", set `status: sent` in its `job.md`, or drag the card in Obsidian.
+2. For each draft: skim `fit.md` (and `check.md`, if the notification says claims need checking), check `cv.pdf` (not for headhunter and getmatch) / `cover-letter.pdf`, and apply using the "How to apply" section (form questions: `/jobs answers <company>` with the questions or a screenshot). Then add "applied to Acme" to `inbox.md`, tell `/jobs` "sent Acme", set `status: sent` in its `job.md`, or drag the card in Obsidian.
 3. Send the follow-ups drafted in the digest. When anyone replies, add a line to `inbox.md` ("rejected by Acme", "Acme call Thu 15:00") or update the status yourself (`screen`, `interview`, `rejected`, …). The next daily run applies the inbox and lists what it changed in the digest.
 4. On Mondays, read `market/<week>.md` and tell `/jobs` which proposals to apply.
 5. `/jobs status` gives you a summary at any time. `dashboard.md` has the charts; `backlog.md` lists good listings not drafted yet ("dismiss Acme backend" in `inbox.md` drops one).
