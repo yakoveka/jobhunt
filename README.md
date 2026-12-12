@@ -84,6 +84,18 @@ Respect each source's terms: RemoteOK and Remotive ask for attribution if you re
 
 See **[SETUP.md](SETUP.md)**. In short: clone the repo, link it as a Claude Code skill, run `/jobs setup` and answer its questions (bring your CV), review what it wrote, try `/jobs draft <url>`, then `./install.sh`.
 
+## Resume template and customization
+
+For applications that need a CV, JobHunt copies your hunt directory’s `cv-master.html` to the application’s `cv.html` and tailors its content. `jobhunt.py render` uses headless Google Chrome to produce `cv.pdf`. The starter template is in [`templates/cv-master.html`](templates/cv-master.html).
+
+In your personal master, customize the header and contact details, summary, experience, skills, and optional sections. Keep `data-src` on the summary and each bullet, and use `class="opt"` for optional bullets. Make any layout changes in the master so drafts share the same styling.
+
+The template prefers Lato, then Arial and other system sans-serif fonts. Install Lato locally to reproduce the intended typography. On macOS with Homebrew, run `brew install --cask font-lato`. The repository ships without font files.
+
+### Existing installations
+
+Updating the repository leaves your personalized master and existing application documents in place. The new stylesheet expects the new `.role` markup, with separate title and date spans. To adopt it, back up your personal master, start with a separate copy of the new template, and transfer your own content, experience entries, `data-src` attributes, and `opt` markers into the new structure. Review the copy before replacing the master in your hunt directory. Previously generated resumes keep their layout until you update or re-draft their application HTML and regenerate the PDFs.
+
 ## Privacy
 
 - Your profile, CVs and applications stay on your machine, in your hunt dir. Fetch state goes to `~/.local/state/jobhunt/`. Config goes to `~/.config/jobhunt/config.toml`.
@@ -93,9 +105,19 @@ See **[SETUP.md](SETUP.md)**. In short: clone the repo, link it as a Claude Code
 ## Development
 
 ```sh
-python3 -B -m unittest discover -s .     # stdlib only, no installs
+python3 -B -m unittest discover -s .
 python3 jobhunt.py --help
 ```
+
+### PDF rendering and tests
+
+The PDF integration test requires Google Chrome in `/Applications` and PyMuPDF in the Python environment running the tests. Install PyMuPDF with `python3 -m pip install PyMuPDF` in a development virtual environment. The test is skipped if either dependency is unavailable. The HTML checks run with the standard library alone.
+
+```sh
+python3 -B -m unittest test_resume_layout -v
+```
+
+To check which fonts Chrome embedded, run `pdffonts "path/to/application/cv.pdf"` from Poppler (`brew install poppler` on macOS). Use the `name` and `emb` columns to identify the embedded fonts. Installed fonts can change line wrapping and pagination slightly.
 
 ## License
 
