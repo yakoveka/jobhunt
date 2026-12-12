@@ -1,0 +1,43 @@
+<header>
+  <h1>Alex Example</h1>
+  <div class="headline">Senior Backend Engineer — Python &amp; PostgreSQL</div>
+  <div class="where">Lisbon, Portugal · Remote<br>
+    alex@example.com · +351 000 000 000 · github.com/alex-example</div>
+</header>
+<section class="summary">
+  <p data-src="profile: identity, skills matrix">Backend engineer with eight years of experience building billing and order systems. I design Python services, tune PostgreSQL queries and plan production migrations with measurable checkpoints and a rollback path. I work with finance and support teams to reconcile payment records and turn recurring incidents into tests and runbooks.</p>
+</section>
+<section>
+  <h2>Professional Experience</h2>
+  <div class="role">
+    <span>Senior Backend Engineer — Acme Payments</span>
+    <span class="dates">03/2022 – 09/2026 · Remote</span>
+  </div>
+  <ul>
+    <li data-src="profile: Acme, billing split [E]">Split the billing monolith into three Django services. Migrated tenants in batches behind a feature flag and checked invoice totals before switching each group. The new billing API reduced p95 latency from 900 ms to 250 ms.</li>
+    <li data-src="profile: Acme, reconciliation [E]">Designed a reconciliation job that compared payment events with settlement records and sent discrepancies to a finance review queue. Added an audit trail so support could trace refunds without asking engineering to query production.</li>
+    <li data-src="profile: Acme, retries [E]">Added idempotency keys and retry limits to Celery workers that process payment webhooks. Wrote tests for duplicate and out of order events so retries could recover a failed job without posting a second ledger entry.</li>
+    <li data-src="profile: Acme, runbook [E]">Led the response to a payment outage and wrote a runbook covering replay, reconciliation and communicating status to support. Tested the replay procedure on a staging copy and added alerts for queues that stopped draining.</li>
+    <li class="opt" data-src="profile: Acme, mentoring [E]">Mentored three engineers through their first production migrations and reviewed their rollout plans, with particular attention to database locks, rollback checkpoints and the dashboards they would use during deployment.</li>
+  </ul>
+  <div class="role">
+    <span>Backend Developer — Small Agency</span>
+    <span class="dates">06/2018 – 02/2022 · Porto</span>
+  </div>
+  <ul>
+    <li data-src="profile: Small Agency, order integrations [E]">Built Django and Flask APIs for retail clients that needed to share inventory and order status with shipping providers. Added integration tests for delayed callbacks and failures during partial shipment.</li>
+    <li data-src="profile: Small Agency, reporting [E]">Replaced recurring manual exports with a scheduled PostgreSQL reporting job. Documented the queries and validation steps so account managers could investigate discrepancies before sending the weekly reports.</li>
+    <li data-src="profile: Small Agency, deployments [E]">Moved three client sites onto a shared Docker build and deployed each site independently. Added health checks and a staging smoke test that caught configuration errors before the sites received traffic.</li>
+  </ul>
+</section>
+<section class="skills">
+  <h2>Skills</h2>
+  <p><b>Languages &amp; backend</b> — Python, SQL, Django, Flask, Celery, REST APIs</p>
+  <p><b>Data</b> — PostgreSQL, Redis</p>
+  <p><b>Infrastructure</b> — AWS (ECS, RDS), Terraform, Docker, GitHub Actions</p>
+</section>
+<section>
+  <h2>Education &amp; languages</h2>
+  <p>BSc Computer Science — University of Somewhere, 2012–2016<br>
+    English C1 · Portuguese native · Spanish B1</p>
+</section>
