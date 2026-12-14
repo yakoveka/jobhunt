@@ -4,7 +4,7 @@
   Tailoring contract (the agent follows it for each application):
     * It copies this file into applications/<dir>/cv.html, then selects, reorders and rewords. It never adds a claim
       that isn't in the profile as [E] (or an [I] the profile explicitly clears).
-    * Elements with class="opt" are optional: kept only when they serve the listing. Target 1 page (2 max for lead roles).
+    * Keep elements with class="opt" when they serve the listing. Prefer a concise CV and use a second page when relevant experience warrants it.
     * The .headline and .where lines are swapped per role family / work mode (variants in the comments below).
     * data-src on the summary and each bullet = provenance (where in the profile the claim comes from). It's invisible in the PDF and
       stays in the copy so you can audit claims before sending.
@@ -74,7 +74,7 @@
 </header>
 
 <section class="summary">
-  <!-- Rewritten per listing: 3 sentences, lead with the listing's core need, then the matching evidence. -->
+  <!-- Summarize the candidate's actual specialization and the strongest evidence relevant to the listing. -->
   <p data-src="profile: identity, skills matrix">Backend engineer with 8 years of Python, most recently owning the billing platform of a payments company: service design, PostgreSQL performance and on-call. I like the unglamorous parts that keep money correct: migrations with a rollback path, runbooks and tests that fail loudly.</p>
 </section>
 

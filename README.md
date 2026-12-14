@@ -4,13 +4,13 @@ A job-search assistant that runs on your Mac with [Claude Code](https://claude.c
 
 1. pulls fresh listings from public job boards and company career pages,
 2. scores each one against **your** criteria (requirements met, role, location, seniority, pay, hard-nos): the agent judges each factor and code adds up the points, so scores don't drift,
-3. fully drafts the best 3–5 applications from today's listings and a 21-day backlog of good ones not drafted yet: a tailored CV and cover letter (as PDFs; headhunter.ge and getmatch applications get no CV, since those sites apply without one), plus fit notes with screening answers and the exact steps to apply, then fact-checks every number and name in them against your profile,
+3. fully drafts the best 3–5 applications from today's listings and a 21-day backlog of good ones waiting to be drafted. It produces a tailored CV and cover letter as PDFs, plus fit notes with screening answers and application steps. Headhunter.ge and getmatch applications skip the CV file. The draft check flags selected numbers, names, credentials, and missing CV source attributes,
 4. drafts follow-up messages for applications that went quiet, and prep notes before each interview,
 5. updates a pipeline dashboard and sends you a notification.
 
 **It never applies, emails or messages anyone.** You review the drafts and send them yourself.
 
-The drafts are only as good as what you tell it about yourself. The setup builds a **profile** where every claim is marked as evidenced or self-reported, and a **master CV** where every bullet records where it came from. The agent may only use what's in those files, so it can't invent a number or inflate your scope, and you can audit every line before sending.
+Setup builds a **profile** that distinguishes evidenced claims from self-reported ones and a **master CV** with sources on its summary and bullets. Review each draft before sending. The automated check can find a number in your source material even when the draft assigns it to the wrong project. Compare claims to their sources and review the wording in the application’s language.
 
 ## How it works
 
@@ -88,13 +88,17 @@ See **[SETUP.md](SETUP.md)**. In short: clone the repo, link it as a Claude Code
 
 For applications that need a CV, JobHunt copies your hunt directory’s `cv-master.html` to the application’s `cv.html` and tailors its content. `jobhunt.py render` uses headless Google Chrome to produce `cv.pdf`. The starter template is in [`templates/cv-master.html`](templates/cv-master.html).
 
+Tailoring changes which achievements you feature, their order, and how you describe them. Keep claims tied to the approved evidence in your profile and master CV. Follow your profile’s **Corrections** and honor the CV rules in `criteria.md`, including confidentiality and skill caveats. The skill uses the general editorial guidance after those rules and borrows vacancy wording only where it accurately describes your experience. Cover letters share the same factual basis and follow `voice.md`. See [the resume editorial guidelines](references/resume-editorial.md).
+
 In your personal master, customize the header and contact details, summary, experience, skills, and optional sections. Keep `data-src` on the summary and each bullet, and use `class="opt"` for optional bullets. Make any layout changes in the master so drafts share the same styling.
 
 The template prefers Lato, then Arial and other system sans-serif fonts. Install Lato locally to reproduce the intended typography. On macOS with Homebrew, run `brew install --cask font-lato`. The repository ships without font files.
 
 ### Existing installations
 
-Updating the repository leaves your personalized master and existing application documents in place. The new stylesheet expects the new `.role` markup, with separate title and date spans. To adopt it, back up your personal master, start with a separate copy of the new template, and transfer your own content, experience entries, `data-src` attributes, and `opt` markers into the new structure. Review the copy before replacing the master in your hunt directory. Previously generated resumes keep their layout until you update or re-draft their application HTML and regenerate the PDFs.
+Update the checkout linked at `~/.claude/skills/jobs` to get the editorial reference on your next CV writing or revision request. Your existing hunt directory, profile, and master work with the reference as they are. To revise an earlier draft, ask `/jobs` to revise the CV for that application.
+
+If you also want to adopt the redesigned HTML layout, back up your personal master, start with a separate copy of the template, and transfer your content, experience entries, `data-src` attributes, and `opt` markers. The stylesheet expects separate title and date spans in each `.role` entry. Review the copy before replacing your master. To apply the layout to an earlier application, update its HTML and render its PDF again.
 
 ## Privacy
 
