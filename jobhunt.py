@@ -2086,6 +2086,10 @@ def main(argv=None) -> int:
         if not csv_path:
             print("jobhunt: no LinkedIn export: set linkedin_connections in the config or pass --csv", file=sys.stderr)
             return 1
+        if not csv_path.is_file():
+            print(f"jobhunt: LinkedIn export not found: {csv_path} "
+                  "(re-export Connections.csv: SETUP.md → LinkedIn connections)", file=sys.stderr)
+            return 1
         people = read_connections(csv_path)
         records, _ = load_scored(a.state)
         apps = a.apps or hunt / "applications"

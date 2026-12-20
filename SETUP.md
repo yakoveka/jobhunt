@@ -105,7 +105,7 @@ Warm intros come from your own LinkedIn connections list. On LinkedIn open Setti
 linkedin_connections = "~/Documents/linkedin/Connections.csv"
 ```
 
-Then run `python3 ~/.claude/skills/jobs/jobhunt.py intros`. It reads the file locally (never the email column) and writes `market/intros.md`; nothing is fetched or sent. Re-export every few weeks to pick up new connections.
+Then run `python3 ~/.claude/skills/jobs/jobhunt.py intros`. It reads the file locally (never the email column) and writes `market/intros.md`; nothing is fetched or sent. Re-export every few weeks to pick up new connections. If the file moves or is deleted, the daily digest says "warm intros off" under Source health until you fix the path.
 
 ## 6. Schedule the daily run
 

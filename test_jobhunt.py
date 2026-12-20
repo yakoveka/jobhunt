@@ -1379,6 +1379,15 @@ class TestIntros(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             rc = jh.main(["--config", str(cfg), "intros", "--state", str(state), "--date", "2026-12-01"])
         self.assertEqual(rc, 1)
+        missing = self.root / "gone" / "Connections.csv"
+        cfg.write_text(f'hunt_dir = "{hunt}"\nlinkedin_connections = "{missing}"\n'
+                       "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 15\n", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = jh.main(["--config", str(cfg), "intros", "--state", str(state), "--date", "2026-12-01"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertTrue(err.getvalue().startswith(f"jobhunt: LinkedIn export not found: {missing}"))
 
 
 class TestSecrets(unittest.TestCase):
