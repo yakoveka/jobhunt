@@ -2,7 +2,7 @@
 # Install / reinstall the daily job-hunt schedule (macOS launchd). Usage: install.sh [HH:MM]   (default 08:40)
 # Why an applet: macOS privacy protection (TCC) blocks launchd-spawned shells from reading ~/Documents, ~/Desktop and
 # iCloud folders, where the repo or the hunt dir often live. A dedicated JobHunt.app asks for access once
-# (macOS prompt → Allow), scoped to that app only; zsh/python/claude started by it inherit the grant.
+# (macOS prompt → Allow), scoped to that app only; zsh/python/claude/agy started by it inherit the grant.
 # If no prompt appears and the log says "Operation not permitted": System Settings → Privacy & Security →
 # Files and Folders (or Full Disk Access) → enable JobHunt.
 set -eu

@@ -1025,6 +1025,58 @@ class TestConfig(unittest.TestCase):
         jh.init(hunt, self.cfg, dt.date(2026, 11, 1), templates=tpl)
         self.assertEqual(jh.load_config(self.cfg)["goal"]["per_week"], 3)
 
+    def test_agent_defaults_and_validation(self):
+        base = 'hunt_dir = "/x"\n[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 5\n'
+        c = jh.load_config(self.write(base))
+        self.assertEqual(c["agent"], {"cli": "claude", "model": "", "daily_effort": "medium", "weekly_effort": "high"})
+
+        c = jh.load_config(self.write(base + '[agent]\ncli = "agy"\nmodel = "gemini-4-carbon"\n'
+                                             'daily_effort = "low"\nweekly_effort = "xhigh"\n'))
+        self.assertEqual(c["agent"], {"cli": "agy", "model": "gemini-4-carbon",
+                                      "daily_effort": "low", "weekly_effort": "xhigh"})
+
+        with self.assertRaisesRegex(jh.ConfigError, r"\[agent\]"):
+            jh.load_config(self.write('agent = "agy"\n' + base))
+        for bad, pattern in (
+            ('[agent]\ncli = "codex"\n', "agent.cli"),
+            ('[agent]\nmodel = 42\n', "agent.model"),
+            ('[agent]\ndaily_effort = "turbo"\n', "agent.daily_effort"),
+            ('[agent]\nweekly_effort = "none"\n', "agent.weekly_effort"),
+        ):
+            with self.assertRaisesRegex(jh.ConfigError, pattern):
+                jh.load_config(self.write(base + bad))
+
+    def test_agent_cli_prints_resolved_settings_and_honors_env_override(self):
+        base = 'hunt_dir = "/x"\n[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 5\n'
+        self.write(base)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JOBHUNT_CLI", None)
+            rc = jh.main(["--config", str(self.cfg), "agent"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().splitlines(), ["claude", "opus", "medium", "high"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"JOBHUNT_CLI": "agy"}):
+            rc = jh.main(["--config", str(self.cfg), "agent"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().splitlines(), ["agy", "gemini-4-neon", "medium", "high"])
+
+        # Configured claude model doesn't leak into an agy override.
+        self.write(base + '[agent]\ncli = "claude"\nmodel = "sonnet"\n')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"JOBHUNT_CLI": "agy"}):
+            rc = jh.main(["--config", str(self.cfg), "agent"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().splitlines(), ["agy", "gemini-4-neon", "medium", "high"])
+
+        # Invalid JOBHUNT_CLI exits 2.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), unittest.mock.patch.dict(os.environ, {"JOBHUNT_CLI": "bogus"}):
+            rc = jh.main(["--config", str(self.cfg), "agent"])
+        self.assertEqual(rc, 2)
+        self.assertIn("JOBHUNT_CLI", err.getvalue())
+
 
 CHECK_MASTER = """<!doctype html>
 <html><head><style>p { margin: 12mm 18px; }</style></head><body>
@@ -1706,6 +1758,55 @@ class TestSponsor(unittest.TestCase):
         self.assertTrue(any(line.startswith("Adyen\tlisted\t") for line in lines), lines)
         self.assertIn("Polarsteps\tnot found\tunconfirmed: it may hire under another legal name", lines)
         self.assertEqual(lines[-1], "SPONSOR IND register updated 1 December 2026, 5 sponsors")
+
+
+class TestPage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = self.root / "config.toml"
+        self.cfg.write_text(f'hunt_dir = "{self.root / "hunt"}"\n'
+                            "[goal]\nstart = 2026-11-01\ndeadline = 2026-12-31\nper_week = 5\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fetch_page_strips_html_and_honors_limit(self):
+        html_doc = b"<html><head><style>body{}</style><script>alert(1)</script></head><body><h1>Role</h1><p>Use Python &amp; Go.</p></body></html>"
+        get = FakeGet({"example.com/job": html_doc})
+        self.assertEqual(jh.fetch_page("https://example.com/job", get, limit=100), "Role\nUse Python & Go.")
+        self.assertEqual(jh.fetch_page("https://example.com/job", get, limit=8), "Role\nUse")
+
+    def test_fetch_page_rejects_non_http_urls(self):
+        get = FakeGet({})
+        for bad in ("file:///etc/passwd", "ftp://example.com/a", "not-a-url", "https:///no-host"):
+            with self.assertRaisesRegex(ValueError, "http"):
+                jh.fetch_page(bad, get)
+        self.assertEqual(get.calls, [])
+
+    def test_page_cli_prints_text_and_handles_errors(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                unittest.mock.patch.object(jh, "http_get", lambda url: b"<p>Senior Backend</p>"):
+            rc = jh.main(["--config", str(self.cfg), "page", "https://example.com/jobs/1"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "Senior Backend")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = jh.main(["--config", str(self.cfg), "page", "file:///etc/passwd"])
+        self.assertEqual(rc, 1)
+        self.assertIn("http", err.getvalue())
+
+        def boom(url):
+            raise urllib.error.URLError(f"boom {url}")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), unittest.mock.patch.object(jh, "http_get", boom):
+            rc = jh.main(["--config", str(self.cfg), "page", "https://example.com/j?app_key=secret123"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("secret123", err.getvalue())
+        self.assertIn("REDACTED", err.getvalue())
 
 
 if __name__ == "__main__":

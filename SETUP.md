@@ -5,9 +5,13 @@ About an hour, most of it answering questions about yourself and checking what t
 ## 1. Install the prerequisites
 
 ```sh
-# Claude Code (other methods: https://code.claude.com/docs/en/setup), then log in once:
+# Pick one coding agent CLI and sign in once:
+# Option A — Claude Code (other methods: https://code.claude.com/docs/en/setup):
 curl -fsSL https://claude.ai/install.sh | bash
 claude
+
+# Option B — Antigravity CLI (`agy`, docs: https://antigravity.google/docs/install):
+agy login
 
 # Python 3.11+ (pick one)
 brew install python
@@ -22,11 +26,17 @@ Install Google Chrome if you don't have it (it renders the PDFs). Optional: [Obs
 
 ```sh
 git clone https://github.com/<you>/jobhunt.git ~/jobhunt      # anywhere you like
+
+# Link for Claude Code:
 mkdir -p ~/.claude/skills
 ln -s ~/jobhunt ~/.claude/skills/jobs                          # Claude Code now knows /jobs
+
+# And/or link for Antigravity CLI (`agy`):
+mkdir -p ~/.gemini/config/skills
+ln -s ~/jobhunt ~/.gemini/config/skills/jobs                   # agy now knows /jobs
 ```
 
-Updating later is just `git -C ~/jobhunt pull`.
+Updating later is just `git -C ~/jobhunt pull`. Where commands below use `~/jobhunt`, you can also run them through your skill symlink.
 
 ## 3. Run the guided setup
 
@@ -37,7 +47,7 @@ Gather first:
 - 3–5 things you wrote yourself and liked (a past cover letter, a good email, a post), for the voice guide
 - a rough idea of your pay floor and target, where you can work from, and what you refuse
 
-Then start Claude Code in any folder and run:
+Then start Claude Code or `agy` in any folder and run:
 
 ```
 /jobs setup
@@ -55,7 +65,7 @@ You can stop at any point. Running `/jobs setup` again continues from what's mis
 ### Doing it by hand instead
 
 ```sh
-python3 ~/.claude/skills/jobs/jobhunt.py init ~/JobHunt
+python3 ~/jobhunt/jobhunt.py init ~/JobHunt
 ```
 
 Then edit the files in `~/JobHunt` (each template explains itself and shows an example persona) and `~/.config/jobhunt/config.toml`.
@@ -83,7 +93,7 @@ Find a real listing you'd apply to and run:
 Open the folder it prints and read `fit.md`, `cv.html` (headhunter and getmatch listings get none) and `cover-letter.html`. When something is off, fix the source (profile, criteria, voice), not just the draft, so the next drafts improve. Then render the PDFs:
 
 ```sh
-python3 ~/.claude/skills/jobs/jobhunt.py render
+python3 ~/jobhunt/jobhunt.py render
 ```
 
 ### Adzuna (optional)
@@ -105,19 +115,34 @@ Warm intros come from your own LinkedIn connections list. On LinkedIn open Setti
 linkedin_connections = "~/Documents/linkedin/Connections.csv"
 ```
 
-Then run `python3 ~/.claude/skills/jobs/jobhunt.py intros`. It reads the file locally (never the email column) and writes `market/intros.md`; nothing is fetched or sent. Re-export every few weeks to pick up new connections. If the file moves or is deleted, the daily digest says "warm intros off" under Source health until you fix the path.
+Then run `python3 ~/jobhunt/jobhunt.py intros`. It reads the file locally (never the email column) and writes `market/intros.md`; nothing is fetched or sent. Re-export every few weeks to pick up new connections. If the file moves or is deleted, the daily digest says "warm intros off" under Source health until you fix the path.
 
 ## 6. Schedule the daily run
 
+If you want the scheduled run to use Antigravity CLI (`agy`) instead of Claude Code, add an `[agent]` block to `~/.config/jobhunt/config.toml`:
+
+```toml
+[agent]
+cli = "agy"                # "claude" (default) or "agy"
+# model = "gemini-4-neon"  # optional override (defaults: "opus" for claude, "gemini-4-neon" for agy)
+# daily_effort = "medium"  # optional override (default: "medium")
+# weekly_effort = "high"   # optional override (default: "high")
+```
+
+Then install the launchd schedule:
+
 ```sh
-~/.claude/skills/jobs/install.sh          # daily at 08:40; or e.g. install.sh 07:30
+~/jobhunt/install.sh          # daily at 08:40; or e.g. install.sh 07:30
 ```
 
 - The first run starts immediately. macOS asks whether **JobHunt** may access your Documents (or Desktop, iCloud) folder: click **Allow**. If you never see the prompt and the log says "Operation not permitted", go to System Settings → Privacy & Security → Files and Folders (or Full Disk Access) and enable JobHunt.
 - A run takes 15–40 minutes. When it's done you get a notification: "Job hunt: N new · D drafted · F follow-ups".
 - If the Mac is asleep at the scheduled time, the run starts when it wakes. It runs at most once a day.
-- The daily run uses Opus at medium effort, the Monday weekly review high. Interactive `/jobs` commands use `effort: high` from `SKILL.md`. The wrapper sets the effort through `CLAUDE_CODE_EFFORT_LEVEL` as well as `--effort`, because the skill's frontmatter overrides `--effort`.
-- The headless run may use Bash only for `python3 ~/.claude/skills/jobs/jobhunt.py …` (scoring, fact check, demand); any other command is denied. A PreToolUse hook that returns `allow` overrides that list, so if yours auto-approves commands (say, anything read-only), make it stand down when `JOBHUNT_HEADLESS` is set: the wrapper sets it for the run, which reads untrusted listings. Afterwards the wrapper recomputes the backlog and re-checks today's drafts; the notification adds "· N claims to check" when the fact check flagged something.
+- The daily run uses medium effort (Opus on Claude Code, Gemini Neon on `agy`) and the Monday weekly review uses high effort. On Claude Code, interactive `/jobs` commands use `effort: high` from `SKILL.md`, and the wrapper sets `CLAUDE_CODE_EFFORT_LEVEL` alongside `--effort` because the skill frontmatter overrides `--effort`. On `agy`, `--model` takes a family slug such as `gemini-4-neon` with `--effort` (or a full effort-suffixed slug, in which case `--effort` is omitted).
+- **Headless permissions:**
+  - **Claude Code:** Bash is limited to `python3 …/jobhunt.py …`; any other command is denied. A PreToolUse hook that returns `allow` overrides that list, so if yours auto-approves commands (say, anything read-only), make it stand down when `JOBHUNT_HEADLESS` is set: the wrapper sets it for the run, which reads untrusted listings.
+  - **Antigravity CLI (`agy`):** Runs with `--sandbox --mode accept-edits --no-server` and a session `--settings` policy (`toolPermission: "request-review"`, `enableTerminalSandbox: true`) that allows only `jobhunt.py` commands outside the Seatbelt sandbox. Workspace search commands (`rg`, `fd`) stay inside the sandbox without network access, and listing pages are fetched via the read-only `jobhunt.py page <url>` command.
+- Afterwards the wrapper recomputes the backlog and re-checks today's drafts; the notification adds "· N claims to check" when the fact check flagged something.
 
 ## Daily routine
 
@@ -132,10 +157,11 @@ Then run `python3 ~/.claude/skills/jobs/jobhunt.py intros`. It reads the file lo
 
 | What | How |
 |---|---|
-| Run now | `~/.claude/skills/jobs/run-daily.sh --force` |
+| Run now | `~/jobhunt/run-daily.sh --force` (override CLI once: `JOBHUNT_CLI=agy ~/jobhunt/run-daily.sh --force`) |
 | Logs | `~/.local/state/jobhunt/logs/<date>.log` |
 | Change the time | `install.sh HH:MM` |
-| Pause / remove the schedule | `~/.claude/skills/jobs/uninstall.sh` (keeps all your data) |
+| Switch CLI or model | `[agent]` in `~/.config/jobhunt/config.toml` |
+| Pause / remove the schedule | `~/jobhunt/uninstall.sh` (keeps all your data) |
 | Change targeting | edit `criteria.md` / `sources.toml`, or accept proposals from the weekly review |
 | Change goal dates or pace | `[goal]` in `~/.config/jobhunt/config.toml` |
 | Profile notes elsewhere (e.g. existing notes in a vault) | list them under `profile` in the config, relative to the hunt dir: `profile = ["../me/profile.md", "../me/roles/*.md"]` |

@@ -1,8 +1,8 @@
 #!/bin/zsh
-# Daily job hunt: fetch → headless Claude (/jobs daily, + /jobs weekly on Mondays) → render PDFs → dashboard → notify.
+# Daily job hunt: fetch → headless agent (/jobs daily, + /jobs weekly on Mondays) → render PDFs → dashboard → notify.
 # Launched by launchd via install.sh (daily; launchd runs it on wake if the Mac was asleep, and at login).
 # Idempotent per day: exits if today's digest already exists.
-# Manual run: ~/.claude/skills/jobs/run-daily.sh [--force]
+# Manual run: <skill-dir>/run-daily.sh [--force]   (override CLI: JOBHUNT_CLI=agy ...)
 set -u
 
 HERE="${0:A:h}"
@@ -25,7 +25,15 @@ for cand in "$(mise which python3 2>/dev/null)" "$(command -v python3)"; do
   [[ -n "$cand" ]] && "$cand" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && { PY="$cand"; break; }
 done
 [[ -n "$PY" ]] || fail "Python 3.11+ not found, see SETUP.md"
-CLAUDE=$(command -v claude) || fail "claude CLI not found, see SETUP.md"
+
+AGENT_INFO=$("$PY" -B "$HERE/jobhunt.py" agent) || fail "agent config problem, see $LOG"
+AGENT_LINES=("${(@f)AGENT_INFO}")
+CLI="$AGENT_LINES[1]"
+MODEL="$AGENT_LINES[2]"
+DAILY_EFFORT="$AGENT_LINES[3]"
+WEEKLY_EFFORT="$AGENT_LINES[4]"
+AGENT_BIN=$(command -v "$CLI") || fail "$CLI CLI not found, see SETUP.md"
+echo "agent: $CLI (model=$MODEL, daily=$DAILY_EFFORT, weekly=$WEEKLY_EFFORT)"
 
 WHERE=$("$PY" -B "$HERE/jobhunt.py" where) || fail "config problem, see $LOG"
 DIRS=("${(@f)WHERE}")
@@ -51,25 +59,70 @@ if [[ ! -s "$STATE/new/$TODAY.tsv" || "${1:-}" == "--force" ]]; then
   "$PY" -B "$HERE/jobhunt.py" fetch --state "$STATE" || fail "fetch failed, see $LOG"
 fi
 
-# Headless Claude may only read the hunt dir (cwd) and the dirs added here: state, config, profile dirs outside it.
+# Headless agent may only read the hunt dir (cwd) and the dirs added here: state, config, profile dirs outside it.
 ADD=(--add-dir "$STATE" --add-dir "${CONFIG:h}")
 for d in "${(@)DIRS[2,-1]}"; do ADD+=(--add-dir "$d"); done
 
-# Bash is limited to jobhunt.py (score, check, demand); any other command is denied, since -p can't prompt.
-# JOBHUNT_HEADLESS=1 tells PreToolUse hooks that auto-approve commands (e.g. "read-only" tiers) to stand down:
-# the run reads untrusted listings, so only --allowedTools may decide.
-# Effort goes in CLAUDE_CODE_EFFORT_LEVEL too: SKILL.md's `effort: high` overrides --effort, but not the env var.
-run_claude() {  # $1 = slash command, $2 = effort
-  ( cd "$HUNT" && JOBHUNT_HEADLESS=1 CLAUDE_CODE_EFFORT_LEVEL="$2" "$CLAUDE" -p "$1" --model opus --effort "$2" --permission-mode acceptEdits \
-      --allowedTools "Read Write Edit Glob Grep WebFetch WebSearch Bash(python3 ~/.claude/skills/jobs/jobhunt.py *)" \
-      "${ADD[@]}" --name "jobs-${1#/jobs }-$TODAY" )
+agy_settings() {
+  "$PY" -B -c '
+import json, os, sys
+here, py, home = sys.argv[1], sys.argv[2], os.path.expanduser("~")
+skill_dirs = list(dict.fromkeys([
+    here,
+    os.path.join(home, ".gemini/config/skills/jobs"),
+    os.path.join(home, ".agents/skills/jobs"),
+    os.path.join(home, ".claude/skills/jobs"),
+]))
+scripts = list(dict.fromkeys([
+    os.path.join(here, "jobhunt.py"),
+    "~/.gemini/config/skills/jobs/jobhunt.py",
+    os.path.join(home, ".gemini/config/skills/jobs/jobhunt.py"),
+    "~/.agents/skills/jobs/jobhunt.py",
+    os.path.join(home, ".agents/skills/jobs/jobhunt.py"),
+    "~/.claude/skills/jobs/jobhunt.py",
+    os.path.join(home, ".claude/skills/jobs/jobhunt.py"),
+]))
+allow = [f"read_file({d})" for d in skill_dirs]
+for s in scripts:
+    for prefix in ("python3", "python3 -B", py, f"{py} -B"):
+        rule = f"command({prefix} {s})"
+        if rule not in allow:
+            allow.append(rule)
+print(json.dumps({
+    "toolPermission": "request-review",
+    "enableTerminalSandbox": True,
+    "permissions": {"allow": allow},
+}))
+' "$HERE" "$PY"
 }
 
-OUT=$(run_claude "/jobs daily" medium); RC=$?
+# Shell execution is restricted to jobhunt.py (score, check, demand, live, sponsor, intros, page); any other
+# outside-sandbox command is denied, since -p can't prompt.
+# JOBHUNT_HEADLESS=1 tells PreToolUse hooks that auto-approve commands (e.g. "read-only" tiers) to stand down:
+# the run reads untrusted listings, so only the wrapper's permission policy may decide.
+run_agent() {  # $1 = slash command, $2 = effort
+  if [[ "$CLI" == "agy" ]]; then
+    local settings extra=()
+    settings=$(agy_settings)
+    [[ -n "$MODEL" ]] && extra+=(--model "$MODEL")
+    if [[ -n "$2" && ! "$MODEL" =~ '-(low|medium|high|xhigh|max)$' && "$MODEL" != *orchestrator* ]]; then
+      extra+=(--effort "$2")
+    fi
+    ( cd "$HUNT" && JOBHUNT_HEADLESS=1 "$AGENT_BIN" -p "$1" "${extra[@]}" --mode accept-edits --sandbox --no-server \
+        --settings "$settings" "${ADD[@]}" )
+  else
+    # Effort goes in CLAUDE_CODE_EFFORT_LEVEL too: SKILL.md's `effort: high` overrides --effort, but not the env var.
+    ( cd "$HUNT" && JOBHUNT_HEADLESS=1 CLAUDE_CODE_EFFORT_LEVEL="$2" "$AGENT_BIN" -p "$1" --model "$MODEL" --effort "$2" --permission-mode acceptEdits \
+        --allowedTools "Read Write Edit Glob Grep WebFetch WebSearch Bash(python3 ~/.claude/skills/jobs/jobhunt.py *) Bash(python3 $HERE/jobhunt.py *)" \
+        "${ADD[@]}" --name "jobs-${1#/jobs }-$TODAY" )
+  fi
+}
+
+OUT=$(run_agent "/jobs daily" "$DAILY_EFFORT"); RC=$?
 print -r -- "$OUT"
 [[ $RC -eq 0 ]] || fail "daily run failed (rc $RC), see $LOG"
 if [[ $(date +%u) == 1 ]]; then
-  run_claude "/jobs weekly" high || notify "weekly review failed, see $LOG"
+  run_agent "/jobs weekly" "$WEEKLY_EFFORT" || notify "weekly review failed, see $LOG"
 fi
 
 # Recompute the backlog from whatever answers the run left, and re-check today's drafts.

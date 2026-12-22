@@ -1,6 +1,6 @@
 # jobhunt
 
-A job-search assistant that runs on your Mac with [Claude Code](https://claude.com/claude-code). Every morning it:
+A job-search assistant that runs on your Mac with [Claude Code](https://claude.com/claude-code) or [Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy`). Every morning it:
 
 1. pulls fresh listings from public job boards and company career pages,
 2. scores each one against **your** criteria (requirements met, role, location, seniority, pay, hard-nos): the agent judges each factor and code adds up the points, so scores don't drift,
@@ -18,7 +18,7 @@ The drafts are only as good as what you tell it about yourself. The setup builds
 flowchart LR
   L[launchd, daily] --> F[jobhunt.py fetch<br/>public sources, prefilter, dedupe]
   F --> T[~/.local/state/jobhunt/new/date.tsv + .jsonl]
-  T --> C["claude -p /jobs daily"]
+  T --> C["claude -p / agy -p /jobs daily"]
   C --> S[scored/date.jsonl: per-factor answers]
   S --> K[jobhunt.py score → ranking + backlog.md]
   K --> C
@@ -31,8 +31,8 @@ flowchart LR
   C -. Mondays .-> W[jobhunt.py demand + market/week.md: funnel review + targeting proposals]
 ```
 
-- `jobhunt.py`: stdlib-only Python. It fetches, prefilters (including companies you applied to in the last 60 days), dedupes, adds up scores and keeps the backlog, fact-checks drafts, counts market demand, finds people you know at target companies, checks listings are still open and looks employers up in the Dutch sponsor register, renders PDFs and builds the dashboard. It never judges fit.
-- `SKILL.md`: the `/jobs` Claude Code skill that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `prep <application>`, `debrief <application>`, `contact <application>`, `offer <application>`, `gaps`, `status`).
+- `jobhunt.py`: stdlib-only Python. It fetches, prefilters (including companies you applied to in the last 60 days), dedupes, reads individual listing pages (`page`), adds up scores and keeps the backlog, fact-checks drafts, counts market demand, finds people you know at target companies, checks listings are still open and looks employers up in the Dutch sponsor register, renders PDFs and builds the dashboard. It never judges fit.
+- `SKILL.md`: the `/jobs` skill (Claude Code and Antigravity CLI) that does the judging and writing (`setup`, `daily`, `weekly`, `draft <url>`, `answers <application>`, `prep <application>`, `debrief <application>`, `contact <application>`, `offer <application>`, `gaps`, `status`).
 - `run-daily.sh` + `install.sh`: the daily schedule (launchd).
 - `templates/`: what your hunt dir starts from, filled with an example persona.
 
@@ -75,14 +75,14 @@ Respect each source's terms: RemoteOK and Remotive ask for attribution if you re
 ## Requirements
 
 - macOS (the scheduler uses launchd; the rest is plain Python and would run elsewhere by hand)
-- [Claude Code](https://claude.com/claude-code) logged in with a plan that covers daily use: one Opus session a day at medium effort, plus a high-effort one on Mondays. Check the cost against your plan
+- [Claude Code](https://claude.com/claude-code) or [Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy`), logged in with a plan that covers daily use: one session a day at medium effort (Opus on Claude Code, Gemini Neon on `agy`), plus a high-effort one on Mondays. Check the cost against your plan
 - Python ≥ 3.11 (`brew install python` or `mise use -g python@3.13`; macOS's built-in `python3` is too old)
 - Google Chrome (renders the PDFs)
 - Optional: [Obsidian](https://obsidian.md) for browsing the hunt dir, with the community plugin **Kanban Bases View** for the drag-and-drop board. Plain Markdown works too
 
 ## Get started
 
-See **[SETUP.md](SETUP.md)**. In short: clone the repo, link it as a Claude Code skill, run `/jobs setup` and answer its questions (bring your CV), review what it wrote, try `/jobs draft <url>`, then `./install.sh`.
+See **[SETUP.md](SETUP.md)**. In short: clone the repo, link it as a Claude Code or Antigravity skill, run `/jobs setup` and answer its questions (bring your CV), review what it wrote, try `/jobs draft <url>`, then `./install.sh`.
 
 ## Resume template and customization
 
@@ -99,7 +99,7 @@ Updating the repository leaves your personalized master and existing application
 ## Privacy
 
 - Your profile, CVs and applications stay on your machine, in your hunt dir. Fetch state goes to `~/.local/state/jobhunt/`. Config goes to `~/.config/jobhunt/config.toml`.
-- Content is sent to Anthropic only through Claude Code, the same as any session you run.
+- Content is sent only to the model provider of the CLI you choose (Anthropic via Claude Code, or Google via Antigravity CLI), the same as any session you run.
 - Fetching sends plain GET requests to public job APIs, job pages (to check a listing is still open) and the IND sponsor register. No accounts, no cookies.
 
 ## Development

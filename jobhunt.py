@@ -5,6 +5,12 @@
       Copy templates/ into <hunt_dir> (never overwrites) and write the config if it doesn't exist yet.
   jobhunt.py where
       Print the hunt dir, then any profile dirs outside it (one per line; run-daily.sh reads this).
+  jobhunt.py agent
+      Print the resolved headless CLI settings (cli, model, daily_effort, weekly_effort, one per line;
+      honors JOBHUNT_CLI env override; run-daily.sh reads this).
+  jobhunt.py page URL [--limit N]
+      Fetch one http(s) page with a plain GET, strip HTML and print plain text (used when the agent has no
+      built-in WebFetch tool, e.g. headless agy).
   jobhunt.py fetch  [--sources F] [--state D] [--date YYYY-MM-DD]
       Pull public job sources, normalise, prefilter, dedupe against earlier runs.
       Writes <state>/new/<date>.jsonl (new candidates) and appends <state>/runs.jsonl.
@@ -1900,7 +1906,24 @@ def render(apps: Path, runner=_run_chrome) -> tuple[list[Path], list[Path]]:
     return done, failed
 
 
+# ---------- page fetch ----------
+PAGE_LIMIT = 12000
+
+
+def fetch_page(url: str, get: Get, limit: int = PAGE_LIMIT) -> str:
+    """Plain HTTP(S) GET → stripped plain text. Rejects non-HTTP(S) schemes so local paths cannot be read."""
+    clean = url.strip()
+    p = urllib.parse.urlsplit(clean)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        raise ValueError(f"page URL must be http(s): {clean}")
+    return text(get(clean).decode("utf-8", "replace"), limit=limit)
+
+
 # ---------- CLI ----------
+
+AGENT_DEFAULTS = {"claude": "opus", "agy": "gemini-4-neon"}
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
 
 class ConfigError(Exception):
     pass
@@ -1908,7 +1931,8 @@ class ConfigError(Exception):
 
 def load_config(path: Path) -> dict:
     """Read and validate the config: {hunt_dir: Path, profile: [glob], goal: {start, deadline, per_week},
-    linkedin_connections: Path | None}. Profile globs are relative to hunt_dir."""
+    linkedin_connections: Path | None, agent: {cli, model, daily_effort, weekly_effort}}.
+    Profile globs are relative to hunt_dir."""
     if not path.exists():
         raise ConfigError(f"config {path} not found: run `/jobs setup` or `jobhunt.py init <hunt_dir>`")
     try:
@@ -1929,9 +1953,35 @@ def load_config(path: Path) -> dict:
     linkedin = raw.get("linkedin_connections")
     if linkedin is not None and not isinstance(linkedin, str):
         raise ConfigError(f"{path}: linkedin_connections must be a path string")
+    agent_raw = raw.get("agent", {})
+    if not isinstance(agent_raw, dict):
+        raise ConfigError(f"{path}: [agent] must be a table (cli, model, daily_effort, weekly_effort)")
+    cli = agent_raw.get("cli", "claude")
+    if not isinstance(cli, str) or cli not in AGENT_DEFAULTS:
+        raise ConfigError(f"{path}: agent.cli must be one of {', '.join(AGENT_DEFAULTS)}")
+    model = agent_raw.get("model", "")
+    if not isinstance(model, str):
+        raise ConfigError(f"{path}: agent.model must be a string")
+    efforts = {}
+    for key, default in (("daily_effort", "medium"), ("weekly_effort", "high")):
+        val = agent_raw.get(key, default)
+        if not isinstance(val, str) or val not in EFFORT_LEVELS:
+            raise ConfigError(f"{path}: agent.{key} must be one of {', '.join(EFFORT_LEVELS)}")
+        efforts[key] = val
     return {"hunt_dir": Path(raw["hunt_dir"]).expanduser(), "profile": profile,
             "goal": {k: goal[k] for k in ("start", "deadline", "per_week")},
-            "linkedin_connections": Path(linkedin).expanduser() if linkedin else None}
+            "linkedin_connections": Path(linkedin).expanduser() if linkedin else None,
+            "agent": {"cli": cli, "model": model.strip(), **efforts}}
+
+
+def resolve_agent(c: dict, cli_override: str | None = None) -> tuple[str, str, str, str]:
+    """Resolve (cli, model, daily_effort, weekly_effort). Overriding cli resets model to that CLI's default."""
+    a = c["agent"]
+    cli = (cli_override or "").strip() or a["cli"]
+    if cli not in AGENT_DEFAULTS:
+        raise ConfigError(f"JOBHUNT_CLI must be one of {', '.join(AGENT_DEFAULTS)} (got {cli!r})")
+    model = a["model"] if (cli == a["cli"] and a["model"]) else AGENT_DEFAULTS[cli]
+    return cli, model, a["daily_effort"], a["weekly_effort"]
 
 
 def where(c: dict) -> list[Path]:
@@ -1980,6 +2030,10 @@ def main(argv=None) -> int:
     i = sub.add_parser("init")
     i.add_argument("hunt_dir", type=Path)
     sub.add_parser("where")
+    sub.add_parser("agent")
+    pg = sub.add_parser("page")
+    pg.add_argument("url")
+    pg.add_argument("--limit", type=int, default=PAGE_LIMIT)
     f = sub.add_parser("fetch")
     f.add_argument("--sources", type=Path, help="default: <hunt_dir>/sources.toml")
     f.add_argument("--state", type=Path, default=DEFAULT_STATE)
@@ -2031,6 +2085,14 @@ def main(argv=None) -> int:
         print(f"hunt dir: {hunt}\nconfig:   {a.config}")
         return 0
 
+    if a.cmd == "page":
+        try:
+            print(fetch_page(a.url, http_get, limit=a.limit))
+        except Exception as e:  # noqa: BLE001
+            print(f"jobhunt: {redact(f'{type(e).__name__}: {e}')}", file=sys.stderr)
+            return 1
+        return 0
+
     try:
         c = load_config(a.config)
     except ConfigError as e:
@@ -2040,6 +2102,14 @@ def main(argv=None) -> int:
 
     if a.cmd == "where":
         print("\n".join(str(p) for p in where(c)))
+        return 0
+
+    if a.cmd == "agent":
+        try:
+            print("\n".join(resolve_agent(c, os.environ.get("JOBHUNT_CLI"))))
+        except ConfigError as e:
+            print(f"jobhunt: {e}", file=sys.stderr)
+            return 2
         return 0
 
     if a.cmd == "dashboard":
