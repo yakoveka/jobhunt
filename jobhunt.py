@@ -27,7 +27,8 @@
   jobhunt.py check [DIR …] [--apps D] [--date YYYY-MM-DD]
       Fact-check drafted cv.html / cover-letter.html (default: today's application folders) against the profile
       and cv-master.html: unbacked numbers, names, credentials, CV bullets without data-src. Writes
-      <app>/check.md; prints "CHECK <n> to check in <m> folders"; exits 1 when anything is flagged.
+      <app>/check.md, with a separate advisory section for possible CV scope and citation issues.
+      Prints "CHECK <n> to check in <m> folders"; exits 1 when there are automated findings.
   jobhunt.py demand [--state D] [--apps D] [--out F] [--days N] [--date YYYY-MM-DD]
       Write <hunt_dir>/market/demand.md: skills asked for in the last N days of scored listings (met / partly /
       missing) and how often each cv-master.html bullet is used in tailored CVs.
@@ -1174,6 +1175,16 @@ NAME_STOPWORDS = set("I January February March April May June July August Septem
                      "Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Monday Tuesday Wednesday Thursday Friday "
                      "Saturday Sunday Dear Hi Hello Regards Best Kind Sincerely Thanks Thank Hiring Team".split())
 
+# A short list of verbs that can turn a contribution into ownership. These are review cues, not findings.
+# Building is only a cue when the matching source describes contributing or supporting.
+BUILD_VERBS = ("built", "создал", "создала", "построил", "построила")
+SUPPORT_VERBS = ("contributed", "supported", "участвовал", "участвовала", "поддерживал", "поддерживала")
+SCOPE_VERBS = re.compile(r"\b(?:" + "|".join((
+    "designed", "architected", "led", "owned", "managed", "headed", "spearheaded",
+    "спроектировал", "спроектировала", "руководил", "руководила", "возглавил", "возглавила",
+    "отвечал за", "отвечала за", *BUILD_VERBS, *SUPPORT_VERBS,
+)) + r")\b")
+
 
 def numbers(s: str) -> list[tuple[str, float]]:
     """Every number in s as (as written, value): '4,000', '4 000', '4.000' and '4k' are all 4000; '2.5m' is 2.5e6;
@@ -1207,23 +1218,24 @@ def backed_name(token: str, backing: str) -> bool:
     return found(token) or all(p in NAME_STOPWORDS or (p and found(p)) for p in token.split("/"))
 
 
-def load_backing(hunt: Path, profile: list[str]) -> str:
-    """The profile files and the master CV as plain text: everything a draft's claims may rest on."""
+def load_backing(hunt: Path, profile: list[str]) -> tuple[str, str | None]:
+    """Return the combined backing text and the master HTML, if present."""
     backing = "\n".join(Path(f).read_text(encoding="utf-8")
                         for pattern in profile
                         for f in sorted(glob.glob(os.path.normpath(str(hunt / pattern)))))
     master = hunt / "cv-master.html"
     if not master.exists():
-        return backing
-    return "\n".join((backing, text(master.read_text(encoding="utf-8"), limit=None)))
+        return backing, None
+    markup = master.read_text(encoding="utf-8")
+    return "\n".join((backing, text(markup, limit=None))), markup
 
 
 class _Provenance(HTMLParser):
-    """(data-src, snippet) for every <li> and the first <p> of the first <section>; the header is ignored."""
+    """Capture the tag, source, and full text of bullets and the summary."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.out: list[tuple[str | None, str]] = []
+        self.out: list[tuple[str, str | None, str]] = []
         self.header = 0
         self.section = 0
         self.captured_p = False
@@ -1250,8 +1262,8 @@ class _Provenance(HTMLParser):
         for i in range(len(self.open) - 1, -1, -1):
             if self.open[i]["tag"] == tag:
                 frame = self.open.pop(i)
-                snippet = re.sub(r"\s+", " ", "".join(frame["parts"])).strip()[:60]
-                self.out.append((frame["src"], snippet))
+                claim = re.sub(r"\s+", " ", "".join(frame["parts"])).strip()
+                self.out.append((tag, frame["src"], claim))
                 break
 
     def handle_data(self, data):
@@ -1260,11 +1272,36 @@ class _Provenance(HTMLParser):
                 frame["parts"].append(data)
 
 
-def provenance(markup: str) -> list[tuple[str | None, str]]:
-    """Each CV bullet's data-src and text snippet, in document order."""
+def cv_claims(markup: str) -> list[tuple[str, str | None, str]]:
+    """Return the CV's bullets and summary with their sources."""
     p = _Provenance()
     p.feed(markup)
     return p.out
+
+
+def provenance(markup: str) -> list[tuple[str | None, str]]:
+    """Source and text snippet for each CV bullet and the summary."""
+    return [(src, claim[:60]) for _, src, claim in cv_claims(markup)]
+
+
+def master_scope(markup: str) -> dict[str, set[str]]:
+    """Group scope verbs from master bullets by exact citation."""
+    sources: dict[str, set[str]] = {}
+    for tag, src, claim in cv_claims(markup):
+        if tag == "li" and src is not None:
+            sources.setdefault(src, set()).update(SCOPE_VERBS.findall(claim.casefold()))
+    return sources
+
+
+def review_bullet(src: str, claim: str, scope: dict[str, set[str]]) -> str:
+    """Return an advisory reason for a citation or possible scope change."""
+    if src not in scope:
+        return "" if src.startswith("profile:") else "Unknown citation"
+    original = scope[src]
+    new_verbs = dict.fromkeys(SCOPE_VERBS.findall(claim.casefold()))
+    escalations = [verb for verb in new_verbs if verb not in original and verb not in SUPPORT_VERBS
+                   and (verb not in BUILD_VERBS or original.intersection(SUPPORT_VERBS))]
+    return f"Possible verb escalation: {', '.join(escalations)}" if escalations else ""
 
 
 def body(markup: str) -> str:
@@ -1272,10 +1309,13 @@ def body(markup: str) -> str:
     return text(markup.split("</header>", 1)[-1], limit=None)
 
 
-def check_app(app: Path, backing: str) -> list[tuple[str, str, str, str]]:
-    """Everything in a draft that the profile and cv-master.html don't back: (file, kind, token, sentence)."""
+def check_app(
+    app: Path, backing: str, scope: dict[str, set[str]] | None = None,
+) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str, str]]]:
+    """Return automated findings and advisory CV review rows."""
     seen: set[tuple[str, str, str]] = set()
     out: list[tuple[str, str, str, str]] = []
+    review: list[tuple[str, str, str]] = []
 
     def add(fname: str, kind: str, token: str, sentence: str = "") -> None:
         if (fname, kind, token) not in seen:
@@ -1307,43 +1347,55 @@ def check_app(app: Path, backing: str) -> list[tuple[str, str, str, str]]:
                 if not CREDENTIAL.search(backing) or any(not backed_name(t, name_backing) for t in suspect):
                     add(fname, "credential", cred.group(0), sentence)
         if fname == "cv.html":
-            # Only a missing data-src is flagged: tailored CVs cite profile sections in their own words.
-            for src, snippet in provenance(markup):
+            for tag, src, claim in cv_claims(markup):
                 if src is None:
-                    add(fname, "no data-src", snippet)
-    return out
+                    add(fname, "no data-src", claim[:60])
+                elif tag == "li" and scope is not None:
+                    reason = review_bullet(src, claim, scope)
+                    if reason:
+                        review.append((src, reason, claim))
+    return out, review
 
 
-def render_check(app_name: str, findings: list[tuple[str, str, str, str]], today: dt.date) -> str:
-    """check.md: one table row per finding, or a single clean line."""
+def render_check(app_name: str, findings: list[tuple[str, str, str, str]], today: dt.date,
+                 review: list[tuple[str, str, str]]) -> str:
+    """Render check.md with automated findings and a separate advisory review."""
     parts = [f"""---
 updated: {today.isoformat()}
 tags: [job-hunt]
 ---
 # Fact check: {app_name}
 
-> Generated by `jobhunt.py check`: don't edit. Each row is something in the draft that the profile and cv-master.html don't back. Fix the draft, or if it's true, add it to the profile and re-run.
+> Generated by `jobhunt.py check`. The automated check flags selected numbers, names, credentials and missing CV source attributes. Review each claim in context.
 """]
+    clean = lambda s: str(s).replace("|", "/")  # noqa: E731
     if not findings:
-        parts.append("Clean: every number, name and credential is backed.\n")
+        parts.append("No automated findings for numbers, names, credentials or missing CV source attributes. "
+                     "Still read each claim against its source.\n")
     else:
-        clean = lambda s: str(s).replace("|", "/")  # noqa: E731
         lines = ["| File | Kind | Token | Sentence |", "|---|---|---|---|"]
         lines += [f"| {clean(f)} | {clean(k)} | {clean(t)} | {clean(s)[:160]} |" for f, k, t, s in findings]
+        parts.append("\n".join(lines) + "\n")
+    if review:
+        lines = ["## Review by hand", "", "These rows do not count as automated findings.", "",
+                 "| Citation | Reason | CV bullet |", "|---|---|---|"]
+        lines += [f"| {clean(src)} | {clean(reason)} | {clean(claim)} |" for src, reason, claim in review]
         parts.append("\n".join(lines) + "\n")
     return "\n".join(parts)
 
 
 def check(apps: list[Path], hunt: Path, profile: list[str], today: dt.date) -> dict[str, int]:
     """Write check.md for each drafted application; {folder name: findings}. Folders without drafts are skipped."""
-    backing = load_backing(hunt, profile)
+    backing, master = load_backing(hunt, profile)
+    scope = master_scope(master) if master is not None else None
     out = {}
     for app in apps:
         if not ((app / "cv.html").exists() or (app / "cover-letter.html").exists()):
             continue
-        findings = check_app(app, backing)
-        (app / "check.md").write_text(render_check(app.name, findings, today), encoding="utf-8")
-        out[app.name] = len(findings)
+        name = app.resolve().name
+        findings, review = check_app(app, backing, scope)
+        (app / "check.md").write_text(render_check(name, findings, today, review), encoding="utf-8")
+        out[name] = len(findings)
     return out
 
 

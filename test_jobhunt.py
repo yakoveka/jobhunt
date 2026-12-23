@@ -6,6 +6,7 @@ import io
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -806,6 +807,27 @@ class TestRender(unittest.TestCase):
             (app / "cover-letter.html").write_text("<p>cl</p>")
             self.assertEqual(jh.pending_renders(Path(d)), [app / "cover-letter.html"])
 
+    def test_render_ignores_version_archives(self):
+        with tempfile.TemporaryDirectory() as d:
+            apps = Path(d)
+            app = apps / "2026-11-01-aster-backend"
+            archived = app / "versions" / "2026-11-01"
+            archived.mkdir(parents=True)
+            (app / "cv.html").write_text("<p>Revised CV</p>", encoding="utf-8")
+            (archived / "cv.html").write_text("<p>Sent CV</p>", encoding="utf-8")
+            (archived / "cover-letter.html").write_text("<p>Sent letter</p>", encoding="utf-8")
+            snapshot_pdf = archived / "cv.pdf"
+            snapshot_pdf.write_bytes(b"%PDF-1.4 archived")
+            os.utime(snapshot_pdf, (1, 1))
+
+            def runner(cmd, timeout):
+                pdf = Path(next(c for c in cmd if c.startswith("--print-to-pdf=")).split("=", 1)[1])
+                pdf.write_bytes(b"%PDF-1.4 revised")
+
+            self.assertEqual(jh.render(apps, runner=runner), ([app / "cv.pdf"], []))
+            self.assertEqual(snapshot_pdf.read_bytes(), b"%PDF-1.4 archived")
+            self.assertFalse((archived / "cover-letter.pdf").exists())
+
     def test_chrome_command(self):
         cmd = jh.chrome_cmd(Path("/a/cv.html"), Path("/a/cv.pdf"), Path("/tmp/prof"))
         self.assertIn("--headless=new", cmd)
@@ -1152,7 +1174,16 @@ class TestCheck(unittest.TestCase):
         return path
 
     def findings(self):
-        return jh.check_app(self.app, jh.load_backing(self.hunt, ["../vault/me.md"]))
+        backing, _ = jh.load_backing(self.hunt, ["../vault/me.md"])
+        findings, _ = jh.check_app(self.app, backing)
+        return findings
+
+    def check_report(self) -> tuple[dict[str, int], str]:
+        counts = jh.check([self.app], self.hunt, ["../vault/me.md"], TODAY)
+        return counts, (self.app / "check.md").read_text(encoding="utf-8")
+
+    def master_bullets(self, bullets: str) -> None:
+        (self.hunt / "cv-master.html").write_text("<section><ul>" + bullets + "</ul></section>", encoding="utf-8")
 
     def test_invented_percent_flagged_and_reformatted_number_passes(self):
         self.cv('<ul><li data-src="profile: Acme [E]">Cut costs by 40% across 4,000 commits at Acme.</li></ul>')
@@ -1181,7 +1212,7 @@ class TestCheck(unittest.TestCase):
         self.assertEqual(self.findings(), [])
 
     def test_provenance_missing_flagged_free_text_source_passes(self):
-        # Tailored CVs cite profile sections in their own words, so only a missing data-src is flagged.
+        # A profile citation can refer directly to the profile.
         self.cv('<ul><li>No source bullet.</li><li data-src="profile: Acme, rewritten [E]">Built it at Acme.</li></ul>')
         self.assertEqual([(k, t) for _, k, t, _ in self.findings()], [("no data-src", "No source bullet.")])
 
@@ -1198,8 +1229,54 @@ class TestCheck(unittest.TestCase):
                          {"2026-11-01-globex-backend": 1})
         self.assertIn("| cv.html | number | 40% |", (self.app / "check.md").read_text(encoding="utf-8"))
         self.cv("")
-        jh.check([self.app], self.hunt, ["../vault/me.md"], TODAY)
-        self.assertIn("Clean:", (self.app / "check.md").read_text(encoding="utf-8"))
+        counts, report = self.check_report()
+        self.assertEqual(counts, {self.app.name: 0})
+        self.assertIn("No automated findings for numbers, names, credentials or missing CV source attributes. "
+                      "Still read each claim against its source.", report)
+        self.assertNotIn("## Review by hand", report)
+
+    def test_escalated_verb_is_advisory(self):
+        self.master_bullets('<li data-src="profile: Aster, API docs [E]">Documented REST APIs with OpenAPI.</li>')
+        self.cv('<ul><li data-src="profile: Aster, API docs [E]">Designed and documented REST APIs with OpenAPI.</li></ul>')
+        counts, report = self.check_report()
+        self.assertEqual(counts, {self.app.name: 0})
+        self.assertIn("## Review by hand", report)
+        self.assertIn("| profile: Aster, API docs [E] | Possible verb escalation: designed |", report)
+
+    def test_scope_checks_full_bullets_and_all_matching_sources(self):
+        self.master_bullets('<li data-src="imports">Разбирала причины сбоев импорта.</li>'
+                            '<li data-src="imports">Спроектировала схему импорта.</li>'
+                            '<li data-src="other">Руководила работой.</li>')
+        self.cv('<ul><li data-src="imports">Спроектировала схему импорта, проверила обработку ошибок '
+                'при повторном запуске и руководила работой.</li></ul>')
+        counts, report = self.check_report()
+        self.assertEqual(counts, {self.app.name: 0})
+        self.assertIn("| imports | Possible verb escalation: руководила |", report)
+
+    def test_built_is_advisory_only_for_contribution_or_support(self):
+        self.master_bullets('<li data-src="contribution">Supported import development.</li>'
+                            '<li data-src="testing">Tested reports.</li>')
+        self.cv('<ul><li data-src="contribution">Built imports.</li>'
+                '<li data-src="testing">Built reports.</li></ul>')
+        counts, report = self.check_report()
+        self.assertEqual(counts, {self.app.name: 0})
+        self.assertIn("| contribution | Possible verb escalation: built |", report)
+        self.assertNotIn("| testing |", report)
+
+    def test_unknown_citation_is_advisory_but_profile_citation_is_allowed(self):
+        self.cv('<ul><li data-src="old-note">Tested imports.</li>'
+                '<li data-src="profile: Aster">Tested reports.</li></ul>')
+        counts, report = self.check_report()
+        self.assertEqual(counts, {self.app.name: 0})
+        self.assertIn("| old-note | Unknown citation | Tested imports. |", report)
+        self.assertNotIn("| profile: Aster |", report)
+
+    def test_missing_master_skips_review(self):
+        (self.hunt / "cv-master.html").unlink()
+        self.cv('<ul><li data-src="old-note">Designed imports.</li></ul>')
+        counts, report = self.check_report()
+        self.assertEqual(counts, {self.app.name: 0})
+        self.assertNotIn("## Review by hand", report)
 
     def test_cover_letter_only_folder_is_checked(self):
         # headhunter and getmatch applications have no cv.html (SKILL.md → no-CV sources).
@@ -1222,6 +1299,22 @@ class TestCheck(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(jh.main(["--config", str(cfg), "check", "--date", "2026-11-01"]), 0)
         self.assertEqual(out.getvalue().splitlines()[-1], "CHECK 0 to check in 1 folders")
+
+        result = subprocess.run(
+            [sys.executable, "-B", str(jh.HERE / "jobhunt.py"), "--config", str(cfg), "check", "."],
+            cwd=self.app, capture_output=True, text=True, check=True,
+        )
+        self.assertIn(f"{self.app.name}: clean", result.stdout)
+        self.assertIn(f"# Fact check: {self.app.name}\n", (self.app / "check.md").read_text(encoding="utf-8"))
+
+
+class TestSkillReferences(unittest.TestCase):
+    def test_editorial_reference_exists(self):
+        skill = (jh.HERE / "SKILL.md").read_text(encoding="utf-8")
+        paths = re.findall(r"`<skill-dir>/(references/[^`]+)`", skill)
+        self.assertIn("references/resume-editorial.md", paths)
+        for path in paths:
+            self.assertTrue((jh.HERE / path).is_file(), path)
 
 
 class TestDemand(unittest.TestCase):
