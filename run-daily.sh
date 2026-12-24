@@ -89,7 +89,7 @@ for s in scripts:
         if rule not in allow:
             allow.append(rule)
 print(json.dumps({
-    "toolPermission": "request-review",
+    "toolPermission": "proceed-in-sandbox",
     "enableTerminalSandbox": True,
     "permissions": {"allow": allow},
 }))
@@ -121,6 +121,8 @@ run_agent() {  # $1 = slash command, $2 = effort
 OUT=$(run_agent "/jobs daily" "$DAILY_EFFORT"); RC=$?
 print -r -- "$OUT"
 [[ $RC -eq 0 ]] || fail "daily run failed (rc $RC), see $LOG"
+[[ -n "${OUT//[[:space:]]/}" ]] || fail "daily run produced no output, see $LOG"
+[[ -s "$HUNT/daily/$TODAY.md" ]] || fail "daily run wrote no digest, see $LOG"
 if [[ $(date +%u) == 1 ]]; then
   run_agent "/jobs weekly" "$WEEKLY_EFFORT" || notify "weekly review failed, see $LOG"
 fi
