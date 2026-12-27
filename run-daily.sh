@@ -120,9 +120,18 @@ run_agent() {  # $1 = slash command, $2 = effort
 
 OUT=$(run_agent "/jobs daily" "$DAILY_EFFORT"); RC=$?
 print -r -- "$OUT"
-[[ $RC -eq 0 ]] || fail "daily run failed (rc $RC), see $LOG"
-[[ -n "${OUT//[[:space:]]/}" ]] || fail "daily run produced no output, see $LOG"
-[[ -s "$HUNT/daily/$TODAY.md" ]] || fail "daily run wrote no digest, see $LOG"
+AGENT_WARN=""
+if [[ ! -s "$HUNT/daily/$TODAY.md" ]]; then
+  [[ $RC -eq 0 ]] || fail "daily run failed (rc $RC), see $LOG"
+  [[ -n "${OUT//[[:space:]]/}" ]] || fail "daily run produced no output, see $LOG"
+  fail "daily run wrote no digest, see $LOG"
+fi
+if [[ $RC -ne 0 ]]; then
+  AGENT_WARN="daily run exited $RC"
+elif [[ -z "${OUT//[[:space:]]/}" ]]; then
+  AGENT_WARN="daily run produced no summary output"
+fi
+[[ -z "$AGENT_WARN" ]] || echo "warn: $AGENT_WARN (digest exists; running post-steps)"
 if [[ $(date +%u) == 1 ]]; then
   run_agent "/jobs weekly" "$WEEKLY_EFFORT" || notify "weekly review failed, see $LOG"
 fi
@@ -135,5 +144,5 @@ CHECK=$("$PY" -B "$HERE/jobhunt.py" check --date "$TODAY" | tee /dev/stderr | gr
 
 SUMMARY=$(print -r -- "$OUT" | grep -E '^JOBS:' | tail -1)
 CLAIMS=${${CHECK#CHECK }%% to check*}
-notify "${SUMMARY:-daily run finished}${CLAIMS:+ · $CLAIMS claims to check} · open daily/$TODAY.md"
+notify "${SUMMARY:-daily run finished}${AGENT_WARN:+ · $AGENT_WARN}${CLAIMS:+ · $CLAIMS claims to check} · open daily/$TODAY.md"
 echo "=== $(date '+%F %T') done"
