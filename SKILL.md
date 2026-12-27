@@ -97,7 +97,7 @@ If the proposed folder already exists, inspect it before writing. Give a confirm
    ## Source health    (from the last runs.jsonl line: errors, sources with 0 new; an error starting "partial:" kept the rows read before it and names the failing ATS org or page: say which org to drop or check; when `intros` failed in step 3: "warm intros off: <its stderr line>")
    ```
    Link application folders with relative markdown links (`[fit](../applications/<dir>/fit.md)`).
-7. PDFs: if you can run Bash, `jobhunt.py render`; otherwise the wrapper renders after you finish. Don't mention PDFs in the digest.
+7. PDFs: in headless runs (`JOBHUNT_HEADLESS=1`), skip `jobhunt.py render` and `jobhunt.py dashboard` — the wrapper runs both after you finish. Do not retry either command outside the sandbox. In interactive runs, run `jobhunt.py render` if you can run Bash. Don't mention PDFs in the digest.
 8. Last line of your final reply, exactly: `JOBS: <new> new · <drafted> drafted · <due> follow-ups`.
 
 ## weekly (Mondays, after daily)
