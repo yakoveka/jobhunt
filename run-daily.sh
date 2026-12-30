@@ -58,6 +58,9 @@ for i in {1..10}; do /sbin/ping -c1 -t5 1.1.1.1 >/dev/null 2>&1 && break; echo "
 if [[ ! -s "$STATE/new/$TODAY.tsv" || "${1:-}" == "--force" ]]; then
   "$PY" -B "$HERE/jobhunt.py" fetch --state "$STATE" || fail "fetch failed, see $LOG"
 fi
+# Refresh warm intros outside the agent sandbox so Connections.csv stays unreachable to the agent
+# while HUNT/market/intros.md stays current for daily triage and drafting.
+"$PY" -B "$HERE/jobhunt.py" intros --state "$STATE" >/dev/null || echo "warn: pre-run intros refresh failed"
 
 # Headless agent may only read the hunt dir (cwd) and the dirs added here: state, config, profile dirs outside it.
 ADD=(--add-dir "$STATE" --add-dir "${CONFIG:h}")
@@ -136,8 +139,9 @@ if [[ $(date +%u) == 1 ]]; then
   run_agent "/jobs weekly" "$WEEKLY_EFFORT" || notify "weekly review failed, see $LOG"
 fi
 
-# Recompute the backlog from whatever answers the run left, and re-check today's drafts.
+# Recompute the backlog from whatever answers the run left, refresh intros for new drafts, and re-check today's drafts.
 "$PY" -B "$HERE/jobhunt.py" score --state "$STATE" >/dev/null || notify "invalid answer lines today, see $LOG"
+"$PY" -B "$HERE/jobhunt.py" intros --state "$STATE" >/dev/null || echo "warn: post-run intros refresh failed"
 CHECK=$("$PY" -B "$HERE/jobhunt.py" check --date "$TODAY" | tee /dev/stderr | grep -E '^CHECK [1-9]')
 "$PY" -B "$HERE/jobhunt.py" render || notify "PDF render failed, see $LOG"
 "$PY" -B "$HERE/jobhunt.py" dashboard || notify "dashboard failed, see $LOG"
